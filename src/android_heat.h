@@ -66,6 +66,7 @@ inline void Tick() {
   using clock = std::chrono::steady_clock;
   using HeadroomFn = float (*)(void*, int);
   static HeadroomFn headroom = nullptr;
+  static int (*status)(void*) = nullptr;
   static void* manager = nullptr;
   static clock::time_point next = clock::now() + std::chrono::seconds(20), told = next;  // (not while it starts)
   static int hot = 0, cool = 0;
@@ -78,6 +79,7 @@ inline void Tick() {
     void* lib = dlopen("libandroid.so", RTLD_NOW);
     auto acquire = lib ? reinterpret_cast<void* (*)()>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
     headroom = lib ? reinterpret_cast<HeadroomFn>(dlsym(lib, "AThermal_getThermalHeadroom")) : nullptr;
+    status = lib ? reinterpret_cast<int (*)(void*)>(dlsym(lib, "AThermal_getCurrentThermalStatus")) : nullptr;
     if (acquire && headroom) manager = acquire();
     if (!manager) {
       off = true;
@@ -85,8 +87,13 @@ inline void Tick() {
       return;
     }
   }
-  const float h = headroom(manager, 10);  // in 10 seconds: 1.0 = the point where the clocks go down
-  if (std::isnan(h) || h <= 0.0f) return;
+  float h = headroom(manager, 10);  // in 10 seconds: 1.0 = the point where the clocks go down
+  if (std::isnan(h) || h <= 0.0f) {
+    // Some phones have no forecast (a Poco F5, all the time): then what Android says now. 2 is "moderate", 3 the clocks going down.
+    const int now_hot = status ? status(manager) : -1;
+    if (now_hot < 0) return;
+    h = now_hot >= 3 ? 1.0f : now_hot == 2 ? 0.95f : 0.5f;
+  }
   hot = h > 0.92f ? hot + 1 : 0;
   cool = h < 0.80f ? cool + 1 : 0;
   int steps = Steps();

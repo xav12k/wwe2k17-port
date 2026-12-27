@@ -1,0 +1,280 @@
+diff --git a/src/ui/vulkan/framegen_slow.h b/src/ui/vulkan/framegen_slow.h
+new file mode 100644
+index 0000000..d654281
+--- /dev/null
++++ b/src/ui/vulkan/framegen_slow.h
+@@ -0,0 +1,53 @@
++// WWE 2K17 port - frame generation while the game itself is slow.
++//
++// Each made picture costs the graphics chip 7 to 15 ms. While the game runs at its 30 there is room for them; when a scene is too heavy
++// they can make it slower still. (Up to 0.3.10 "too late" was measured against the game's own pace, so at 12 pictures a second nothing
++// was ever too late.) So below about 21 a second they stop for 6 seconds. Is the game clearly faster then, they rest; if not, it was
++// not their fault and they go on.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++
++struct SlowGame {
++  enum What { kNothing, kTry, kRest, kBack };
++  static constexpr double kSlowMs = 46.7;  // 30 wanted, 21.4 there
++  static constexpr int64_t kSecond = 1000000000ll;
++
++  double before = 0, without = 0;  // ms between two pictures of the game with made ones, and without
++  int64_t until = 0;  // no made pictures up to then
++
++  // About once a second. ms: between two of the game's pictures now; making: made pictures are allowed now (no rest).
++  What Look(int64_t now, double ms, bool making) {
++    if (!making) {
++      without = ms;  // (measured now: once they are made again it is their speed)
++      return kNothing;
++    }
++    if (trying_) {
++      trying_ = false;
++      slow_ = 0;
++      if (without < before * 0.87) {
++        until = now + pause_;
++        pause_ = std::min(pause_ * 2, 120 * kSecond);
++        return kRest;
++      }
++      next_ = now + 60 * kSecond;
++      return kBack;
++    }
++    if (ms <= kSlowMs) {
++      slow_ = 0;
++      if (++good_ > 60) pause_ = 20 * kSecond;
++      return kNothing;
++    }
++    good_ = 0;
++    if (++slow_ < 5 || now < next_) return kNothing;
++    before = ms;
++    trying_ = true;
++    until = now + 6 * kSecond;
++    return kTry;
++  }
++
++ private:
++  bool trying_ = false;
++  int slow_ = 0, good_ = 0;
++  int64_t next_ = 0, pause_ = 20 * kSecond;
++};
+diff --git a/src/ui/vulkan/gpu_clock_android.cpp b/src/ui/vulkan/gpu_clock_android.cpp
+index d2b8f11..6c631f3 100644
+--- a/src/ui/vulkan/gpu_clock_android.cpp
++++ b/src/ui/vulkan/gpu_clock_android.cpp
+@@ -11,6 +11,7 @@
+ 
+ #if REX_PLATFORM_ANDROID && defined(__aarch64__)
+ 
++#include <dlfcn.h>
+ #include <elf.h>
+ #include <link.h>
+ #include <linux/ioctl.h>
+@@ -21,6 +22,8 @@
+ #include <atomic>
+ #include <cerrno>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <mutex>
+ 
+@@ -179,6 +182,29 @@ int64_t Seconds() {
+ bool g_hooked = false;
+ int64_t g_until = 0, g_released = 0, g_hold = 60;
+ 
++// Android's own word for it: 0 none, 1 light, 2 moderate, 3 severe (the clocks go down), up to 6; -1 it does not say.
++int Heat() {
++  static int (*status)(void*) = nullptr;
++  static void* manager = nullptr;
++  static bool asked = false;
++  if (!asked) {
++    asked = true;
++    void* const lib = dlopen("libandroid.so", RTLD_NOW);
++    const auto acquire = lib ? reinterpret_cast<void* (*)()>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
++    status = lib ? reinterpret_cast<int (*)(void*)>(dlsym(lib, "AThermal_getCurrentThermalStatus")) : nullptr;
++    if (acquire && status) manager = acquire();
++  }
++  return manager ? status(manager) : -1;
++}
++long Number(const char* path) {
++  char text[32] = "";
++  FILE* const f = std::fopen(path, "re");
++  if (!f) return -1;
++  const bool ok = std::fgets(text, sizeof(text), f) != nullptr;
++  std::fclose(f);
++  return ok ? std::atol(text) : -1;
++}
++
+ }  // namespace
+ 
+ void Hook() {
+@@ -195,17 +221,48 @@ void Judge(double frames) {
+   if (!g_hooked) return;
+   const int64_t now = Seconds();
+   if (!g_want.load(std::memory_order_relaxed)) {
+-    if (frames < 0.75) return;
++    if (frames < 0.75 || Heat() >= 2) return;
+     if (g_released && now - g_released < 60 && g_hold < 240) g_hold *= 2;  // given back too early the last time
+     g_until = now + g_hold;
+     Want(true);
+     REXLOG_INFO("[fg] a made picture takes {:.2f} frames: the highest graphics clock for {} s", frames, g_hold);
+-  } else if (now > g_until) {
+-    g_released = now;
+-    Want(false);
+   }
+ }
+ 
++void Tick() {
++  if (!g_hooked || !g_want.load(std::memory_order_relaxed)) return;
++  const int64_t now = Seconds();
++  const bool hot = Heat() >= 2;
++  if (now <= g_until && !hot) return;
++  g_released = now;
++  Want(false);
++  if (hot) REXLOG_INFO("[fg] the phone is hot: no highest graphics clock");
++}
++
++std::string Phone() {
++  std::string s = "heat ";
++  const int heat = Heat();
++  s += heat < 0 ? "not told" : std::to_string(heat) + " of 6";
++  long now = -1, most = -1;
++  int core = -1;
++  for (int i = 0; i < 12; ++i) {
++    const std::string cpu = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/";
++    const long top = Number((cpu + "cpuinfo_max_freq").c_str());
++    if (top > most) most = top, core = i, now = Number((cpu + "scaling_cur_freq").c_str());
++  }
++  if (core >= 0) {
++    const long allowed = Number(("/sys/devices/system/cpu/cpu" + std::to_string(core) + "/cpufreq/scaling_max_freq").c_str());
++    s += ", fastest core " + std::to_string(now / 1000) + " MHz (allowed " + std::to_string(allowed / 1000) + " of " +
++         std::to_string(most / 1000) + ")";
++  }
++  const long gpu = Number("/sys/class/kgsl/kgsl-3d0/gpuclk"), busy = Number("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"),
++             limit = Number("/sys/class/kgsl/kgsl-3d0/thermal_pwrlevel");
++  if (gpu > 0) s += ", graphics chip " + std::to_string(gpu / 1000000) + " MHz";
++  if (busy >= 0) s += ", " + std::to_string(busy) + "% busy";
++  if (limit > 0) s += ", held down by " + std::to_string(limit) + " steps because of heat";
++  return s;
++}
++
+ std::string State() {
+   return !g_hooked ? "the phone chooses the clock" : g_want.load(std::memory_order_relaxed) ? "highest clock" : "the phone chooses the clock";
+ }
+@@ -218,6 +275,8 @@ namespace rex::ui::vulkan::gpu_clock {
+ void Hook() {}
+ void Want(bool) {}
+ void Judge(double) {}
++void Tick() {}
++std::string Phone() { return ""; }
+ std::string State() { return "the phone chooses the clock"; }
+ }  // namespace rex::ui::vulkan::gpu_clock
+ 
+diff --git a/src/ui/vulkan/gpu_clock_android.h b/src/ui/vulkan/gpu_clock_android.h
+index b9f5fa2..4cb66e6 100644
+--- a/src/ui/vulkan/gpu_clock_android.h
++++ b/src/ui/vulkan/gpu_clock_android.h
+@@ -5,7 +5,12 @@ namespace rex::ui::vulkan::gpu_clock {
+ // After the driver is loaded, before a device is made: from then on this app can ask the kernel's driver (KGSL) for the highest clock.
+ void Hook();
+ void Want(bool highest);
+-// Every 60 made pictures: how long one takes, in frames of the game.
++// Every 60 made pictures: how long one takes, in frames at the speed the game should have (not the one it has: a slow game's long
++// frames made everything look fast enough).
+ void Judge(double frames);
++// About once a second, also while no pictures are made: the highest clock ends after its time, and at once on a hot phone.
++void Tick();
++// For the log: how hot the phone says it is, and the clocks of the fastest processor and of the graphics chip, where it tells them.
++std::string Phone();
+ std::string State();
+ }  // namespace rex::ui::vulkan::gpu_clock
+diff --git a/src/ui/vulkan/vulkan_framegen.cpp b/src/ui/vulkan/vulkan_framegen.cpp
+index 456c750..8666560 100644
+--- a/src/ui/vulkan/vulkan_framegen.cpp
++++ b/src/ui/vulkan/vulkan_framegen.cpp
+@@ -18,6 +18,8 @@
+ #include <rex/ui/vulkan/presenter.h>
+ #include <rex/ui/vulkan/util.h>
+ 
++#include "framegen_slow.h"
++
+ #if !REX_PLATFORM_ANDROID
+ 
+ namespace rex::ui::vulkan {
+@@ -555,11 +557,47 @@ struct VulkanPresenter::Framegen {
+     int64_t told = NowNs(), pause = 10000000000ll;
+     int64_t sum = 0, few_sum = 0;
+     uint32_t count = 0, late = 0, run = 0, late_run = 0, few = 0;
++    SlowGame slow;
++    int64_t looked = told;
+     while (true) {
+       Job j;
++      // Once a second, also while nothing is made:
++      if (const int64_t now = NowNs(); now - looked > 1000000000ll) {
++        looked = now;
++        gpu_clock::Tick();
++        const double ms = double(every.load(std::memory_order_relaxed)) / 1e6;
++        switch (slow.Look(now, ms, now > rest_until.load(std::memory_order_relaxed))) {
++          case SlowGame::kTry:
++            rest_until = slow.until;
++            REXLOG_INFO("[fg] the game needs {:.1f} ms for a picture: is it faster without made ones?", ms);
++            SetWhy("a look whether the game is faster without");
++            break;
++          case SlowGame::kRest:
++            rest_until = slow.until;
++            REXLOG_INFO("[fg] {:.1f} ms instead of {:.1f}: a rest of {} s", slow.without, slow.before, (slow.until - now) / 1000000000);
++            SetWhy("a rest, the game is too slow for it");
++            break;
++          case SlowGame::kBack:
++            REXLOG_INFO("[fg] {:.1f} ms instead of {:.1f}: no gain, made pictures again", slow.without, slow.before);
++            break;
++          case SlowGame::kNothing: break;
++        }
++        if (now - told > 30000000000ll) {
++          if (count) {
++            REXLOG_INFO("[fg] {} pictures made, {} of them late; one is ready {:.1f} ms after the game's, every {:.1f} ms; {}", count, late,
++                        double(sum) / count / 1e6, ms, gpu_clock::State());
++          } else {
++            REXLOG_INFO("[fg] no pictures made for 30 s, the game's every {:.1f} ms; {}", ms, gpu_clock::State());
++          }
++          REXLOG_INFO("[fg] phone: {}", gpu_clock::Phone());
++          told = now;
++          count = late = 0;
++          sum = 0;
++        }
++      }
+       {
+         std::unique_lock<std::mutex> lock(mutex);
+-        cv.wait(lock, [this] { return quit.load() || !jobs.empty(); });
++        cv.wait_for(lock, std::chrono::seconds(1), [this] { return quit.load() || !jobs.empty(); });
+         if (quit.load()) {
+           for (const Job& left : jobs) {
+             if (left.made_fd >= 0) close(left.made_fd);
+@@ -569,6 +607,7 @@ struct VulkanPresenter::Framegen {
+           showing.store(false, std::memory_order_release);
+           return;
+         }
++        if (jobs.empty()) continue;
+         j = jobs.front();
+         jobs.pop_front();
+       }
+@@ -596,17 +635,11 @@ struct VulkanPresenter::Framegen {
+       }
+       few_sum += took;
+       if (++few == 60) {
+-        gpu_clock::Judge(double(few_sum) / few / double(frame));
++        // (in frames at the speed it should have: 60, or 30)
++        gpu_clock::Judge(double(few_sum) / few / (twice_60 && frame < 25000000 ? 16666667.0 : 33333333.0));
+         few = 0;
+         few_sum = 0;
+       }
+-      if (NowNs() - told > 30000000000ll) {
+-        REXLOG_INFO("[fg] {} pictures made, {} of them late; one is ready {:.1f} ms after the game's, every {:.1f} ms; {}", count, late,
+-                    double(sum) / count / 1e6, double(frame) / 1e6, gpu_clock::State());
+-        told = NowNs();
+-        count = late = 0;
+-        sum = 0;
+-      }
+     }
+   }
+ 
