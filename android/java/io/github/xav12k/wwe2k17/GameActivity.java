@@ -33,6 +33,8 @@ public class GameActivity extends SDLActivity {
     // libmain.so (src/frame_counter.h): the game's frames so far.
     static native long nativeFrameCount();
     static native long nativeMadeCount();   // the pictures between them, from frame generation
+    static native String nativeFramegenWhy();
+    static boolean framegen;                // it is turned on in the launcher
 
     private TouchOverlay overlay;
     private FpsOverlay fps;
@@ -70,7 +72,8 @@ public class GameActivity extends SDLActivity {
             }
             // With frame generation one that 60 fits into evenly.
             String[] args = getIntent().getStringArrayExtra(EXTRA_ARGS);
-            if (args != null && java.util.Arrays.asList(args).contains("--framegen=true") && FrameGen.screen(this) != null)
+            framegen = args != null && java.util.Arrays.asList(args).contains("--framegen=true");
+            if (framegen && FrameGen.screen(this) != null)
                 best = FrameGen.screen(this);
             lp.preferredDisplayModeId = best.getModeId();
         } catch (Throwable ignored) {

@@ -224,4 +224,15 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_github_xav12k_wwe2k17_GameActivity_na
   }();
   return made ? static_cast<jlong>(made()) : 0;
 }
+// Why there are none at the moment.
+extern "C" JNIEXPORT jstring JNICALL Java_io_github_xav12k_wwe2k17_GameActivity_nativeFramegenWhy(JNIEnv* env, jclass) {
+  static const auto why = [] {
+    void* const lib = dlopen("librexruntime.so", RTLD_NOW);
+    return lib ? reinterpret_cast<void (*)(char*, size_t)>(dlsym(lib, "rex_framegen_why")) : nullptr;
+  }();
+  char text[200] = "";
+  if (why) why(text, sizeof(text));
+  for (char& c : text) if (c & 0x80) c = '?';  // (NewStringUTF wants its own kind of UTF-8)
+  return env->NewStringUTF(text);
+}
 #endif

@@ -20,6 +20,7 @@ public class FpsOverlay extends TextView {
     private final int what;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private long lastFrames = -1, lastMade, lastTime;
+    private int without;   // ticks in a row without a made picture
     private boolean running;
 
     public FpsOverlay(Context context, int what) {
@@ -84,6 +85,13 @@ public class FpsOverlay extends TextView {
                     float t = batteryTemp();
                     if (sb.length() > 0) sb.append("  ");
                     sb.append(t > -100 ? String.format(java.util.Locale.ROOT, "%.1f C", t) : "--.- C");
+                }
+                // Frame generation is on but makes nothing for 4 seconds: say why, small, on a second line.
+                without = GameActivity.framegen && dm == 0 && df > 0 ? without + 1 : 0;
+                if (without > 8) {
+                    String why = "";
+                    try { why = GameActivity.nativeFramegenWhy(); } catch (UnsatisfiedLinkError ignored) { }
+                    sb.append("\nFrame generation: ").append(why.length() > 70 ? why.substring(0, 70) + "..." : why);
                 }
                 setText(sb.toString());
             }

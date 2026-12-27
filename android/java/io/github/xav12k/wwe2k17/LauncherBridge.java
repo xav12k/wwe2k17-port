@@ -507,6 +507,30 @@ public class LauncherBridge {
         }
     }
 
+    /** What matters in a log that is too long to send: what says why something does not work (frame generation, warnings, errors),
+     *  then its start (phone, driver, settings), then its end. */
+    private static String digest(File f, int max) throws Exception {
+        StringBuilder key = new StringBuilder(), head = new StringBuilder();
+        java.util.HashMap<String, Integer> seen = new java.util.HashMap<>();
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"))) {
+            for (String l; (l = r.readLine()) != null; ) {
+                if (l.length() > 400) l = l.substring(0, 400) + " ...";
+                boolean matters = l.contains("[fg]") || l.contains("[warning]") || l.contains("[error]") || l.contains("[critical]");
+                if (matters && key.length() < max / 3) {
+                    String kind = l.replaceAll("[0-9]+", "").replaceAll("^\\[[^\\]]*\\]", "");
+                    if (kind.length() > 60) kind = kind.substring(0, 60);
+                    Integer n = seen.get(kind);
+                    seen.put(kind, n == null ? 1 : n + 1);
+                    if (n == null || n < 6) key.append(l).append('\n');
+                }
+                if (head.length() < max / 3) head.append(l).append('\n');
+            }
+        }
+        String end = tail(f, max / 3);
+        return "WWE 2K17 log " + f.getName() + ", " + (f.length() >> 10) + " KB\n==== what matters\n" + key + "\n==== start\n" + head
+                + "\n==== end\n" + (f.length() > max / 3 ? end.substring(end.indexOf('\n') + 1) : end);
+    }
+
     private void showLog() {
         new Thread(() -> {
             File log = newestLog(a);
@@ -516,7 +540,7 @@ public class LauncherBridge {
             }
             final String text;
             try {
-                text = tail(log, 30000);
+                text = digest(log, 60000);
             } catch (Exception e) {
                 toast("Could not read the log: " + e.getMessage());
                 return;
@@ -529,11 +553,22 @@ public class LauncherBridge {
                 t.setPadding(24, 16, 24, 16);
                 ScrollView s = new ScrollView(a);
                 s.addView(t);
-                s.post(() -> s.fullScroll(ScrollView.FOCUS_DOWN));
                 new android.app.AlertDialog.Builder(a).setTitle(log.getName()).setView(s)
                         .setPositiveButton("Close", null).show();
             });
         }, "log-view").start();
+    }
+
+    /** The whole log as a file that can be attached: Download/WWE2K17_log.txt (needs the file access the game folder needs too). */
+    private static boolean save(File log) {
+        File to = new File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "WWE2K17_log.txt");
+        try (java.io.InputStream in = new java.io.FileInputStream(log); java.io.OutputStream o = new java.io.FileOutputStream(to)) {
+            byte[] b = new byte[65536];
+            for (int n; (n = in.read(b)) > 0; ) o.write(b, 0, n);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @JavascriptInterface
@@ -545,16 +580,19 @@ public class LauncherBridge {
                 return;
             }
             final String text;
+            final boolean copied;
             try {
-                text = tail(log, 100000);
+                text = digest(log, 150000);
+                copied = save(log);
             } catch (Exception e) {
                 toast("Could not read the log: " + e.getMessage());
                 return;
             }
             a.runOnUiThread(() -> {
                 Intent s = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-                        .putExtra(Intent.EXTRA_SUBJECT, "WWE 2K17 log (last 100 KB)");
+                        .putExtra(Intent.EXTRA_SUBJECT, "WWE 2K17 log");
                 a.startActivity(Intent.createChooser(s, "Share log"));
+                if (copied) Toast.makeText(a, "The whole log is also in Download/WWE2K17_log.txt", Toast.LENGTH_LONG).show();
             });
         }, "share-log").start();
     }
