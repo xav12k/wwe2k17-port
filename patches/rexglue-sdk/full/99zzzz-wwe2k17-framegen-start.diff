@@ -1,0 +1,215 @@
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index ae03871..01d59b8 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -1694,7 +1694,7 @@ void CommandProcessor::Type0BlockSplitFrameEnd() {
+     return;
+   }
+   uint32_t frames = counter_ - stats.last_summary_frame;
+-  if (frames < 300) {
++  if (frames < 300000) {  // (WWE 2K17 port: counter_ goes up about 1000 times a second here)
+     return;
+   }
+   if (stats.any_counted()) {
+@@ -3725,7 +3725,8 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
+       if (anatomy) {
+         AnatomyEndDraw(vgt_draw_initiator.value, is_indexed, draw_succeeded, (packet & 1) != 0);
+       }
+-      if (!draw_succeeded) {
++      static uint32_t failed_draws = 0;  // (WWE 2K17 port: not each one, see "Resolve region is empty")
++      if (!draw_succeeded && (++failed_draws <= 4 || failed_draws % 10000 == 0)) {
+         auto vgt_output_path_cntl = (D3dFeedDrawRegs() ? *D3dFeedDrawRegs() : *register_file_).Get<reg::VGT_OUTPUT_PATH_CNTL>();
+         auto vgt_hos_cntl = (D3dFeedDrawRegs() ? *D3dFeedDrawRegs() : *register_file_).Get<reg::VGT_HOS_CNTL>();
+         auto rb_modecontrol = (D3dFeedDrawRegs() ? *D3dFeedDrawRegs() : *register_file_).Get<reg::RB_MODECONTROL>();
+@@ -4533,7 +4534,7 @@ void CommandProcessor::SceneCrowdFrameEnd() {
+   if (g_own_crowd_frame_hook) g_own_crowd_frame_hook(this);
+   const uint64_t frame = counter_;
+   // wwe2k14 patch (Session 87, crowd2): the crowd census, one line per window of 600 guest frames with any crowd draw.
+-  if (const uint64_t w = frame / 600; w != g_crowd_census_window) {
++  if (const uint64_t w = frame / 600000; w != g_crowd_census_window) {
+     static const char* const kNames[3] = {"cards D5E2FCC9F76BC40C", "entrance C1028A64EFCF8229",
+                                           "match 183CC64A4C4E96AC"};
+     if (g_crowd_census_window != UINT64_MAX) {
+@@ -4553,8 +4554,8 @@ void CommandProcessor::SceneCrowdFrameEnd() {
+         }
+         REXGPU_INFO("[scene][crowd] census (gpu_native_own_crowd_all {}), frames {}-{}: reached the game's draw in all: "
+                     "{}{}",
+-                    REXCVAR_GET(gpu_native_own_crowd_all) ? "on" : "off", g_crowd_census_window * 600,
+-                    g_crowd_census_window * 600 + 599, game, text);
++                    REXCVAR_GET(gpu_native_own_crowd_all) ? "on" : "off", g_crowd_census_window * 600000,
++                    g_crowd_census_window * 600000 + 599999, game, text);
+       }
+       for (CrowdCensus& c : g_crowd_census) c = CrowdCensus();
+     }
+diff --git a/src/graphics/util/draw.cpp b/src/graphics/util/draw.cpp
+index 27c243e..81b9d05 100644
+--- a/src/graphics/util/draw.cpp
++++ b/src/graphics/util/draw.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <atomic>
+ #include <algorithm>
+ #include <cmath>
+ 
+@@ -1086,7 +1087,9 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
+ 
+   assert_true(x0 < x1 && y0 < y1);
+   if (x0 >= x1 || y0 >= y1) {
+-    REXGPU_ERROR("Resolve region is empty");
++    static std::atomic<uint32_t> empty_ones{0};  // (WWE 2K17 port: harmless, and up to 60 a second: not each one)
++    const uint32_t n = empty_ones.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n <= 4 || n % 10000 == 0) REXGPU_WARN("Resolve region is empty (the {}. time)", n);
+     return false;
+   }
+ 
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index 0d48002..c5ce6d1 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -1837,6 +1837,14 @@ void Presenter::SetPaintModeFromUIThread(PaintMode new_mode) {
+     paint_mode_ = new_mode;
+   }
+   UpdateUITicksNeededFromUIThread();
++  static int changes = 0;
++  if (REXCVAR_GET(framegen) && ++changes <= 40) {
++    REXLOG_INFO("[fg] pictures shown by {} ({} overlay(s), implicit vsync {})",
++                new_mode == PaintMode::kGuestOutputThreadImmediately ? "the game's side: frame generation can run"
++                : new_mode == PaintMode::kNone                       ? "nobody"
++                                                                     : "the UI thread: no frame generation meanwhile",
++                ui_drawers_.size(), surface_paint_connection_has_implicit_vsync_);
++  }
+ }
+ 
+ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintable) const {
+@@ -1849,7 +1857,8 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
+   if (!REXCVAR_GET(host_present_from_non_ui_thread)) {
+     return PaintMode::kUIThreadOnRequest;
+   }
+-  if (surface_paint_connection_has_implicit_vsync_) {
++  // (WWE 2K17 port: with frame generation a thread of its own shows the pictures, so no wait there holds the game up.)
++  if (surface_paint_connection_has_implicit_vsync_ && !REXCVAR_GET(framegen)) {
+     // Don't be causing host vertical sync CPU waits in the thread generating
+     // the guest output.
+     return PaintMode::kUIThreadOnRequest;
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index 50936fa..48680f7 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -471,7 +471,8 @@ void ReXApp::LaunchModule() {
+     // Register the achievement notification callback now that the runtime and
+     // KernelState are guaranteed to exist. Done here (not OnCreateDialogs)
+     // because KernelState is null during SetupPresentation.
+-    if (!achievement_notification_) {
++    // (WWE 2K17 port: the pop-up is drawn by the UI thread, always, also when it is empty, and then frame generation cannot run.)
++    if (!achievement_notification_ && rex::cvar::GetFlagByName("framegen") != "true") {
+       achievement_notification_ =
+           std::shared_ptr<ui::AchievementNotificationDialog>(CreateAchievementNotificationDialog());
+     }
+diff --git a/src/ui/vulkan/vulkan_framegen.cpp b/src/ui/vulkan/vulkan_framegen.cpp
+index a7909ec..6a3a5fe 100644
+--- a/src/ui/vulkan/vulkan_framegen.cpp
++++ b/src/ui/vulkan/vulkan_framegen.cpp
+@@ -58,6 +58,8 @@ namespace rex::ui::vulkan {
+ 
+ namespace {
+ 
++std::atomic<uint64_t> g_made{0};  // made pictures shown so far
++
+ int64_t NowNs() {
+   timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+@@ -97,6 +99,11 @@ void Barrier(const VulkanDevice::Functions& dfn, VkCommandBuffer cb, VkImage ima
+ 
+ }  // namespace
+ 
++// For the app's FPS counter (looked up by name).
++extern "C" __attribute__((visibility("default"), used)) uint64_t rex_framegen_made() {
++  return g_made.load(std::memory_order_relaxed);
++}
++
+ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputImage::CreateFromHardwareBuffer(
+     const VulkanDevice* const vulkan_device, void* const buffer, const uint32_t width, const uint32_t height) {
+   const VulkanDevice::Functions& dfn = vulkan_device->functions();
+@@ -511,6 +518,7 @@ struct VulkanPresenter::Framegen {
+         if (use) {
+           sum_made += took;
+           ++shown;
++          g_made.fetch_add(1, std::memory_order_relaxed);
+           SleepUntil(t + half);
+           last_real = t + half;
+         }
+@@ -588,6 +596,7 @@ bool VulkanPresenter::FramegenTakeFrame() {
+   const VkExtent2D size = image->extent();
+   if (!framegen_) {
+     if (size.width < 64) return false;
++    REXLOG_INFO("[fg] first picture ({}x{}): starting", size.width, size.height);
+     framegen_ = new Framegen(*this, vulkan_device_, size);
+     framegen_->starter = std::thread([fg = framegen_] {
+       pthread_setname_np(pthread_self(), "fg-start");
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index bfb007c..4cdcca2 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -77,6 +77,7 @@ AcquireFenceState g_acquire_fence;
+ #endif
+ 
+ #if REX_PLATFORM_ANDROID
++#include <dlfcn.h>
+ #include <rex/ui/surface_android.h>
+ #endif
+ #if REX_PLATFORM_GNU_LINUX
+@@ -103,6 +104,8 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
+ 
+ // wwe2k14 patch (Session 93, idea 14): present_display_timing is defined in vulkan_device.cpp (it decides the extension).
+ REXCVAR_DECLARE(bool, present_display_timing);
++REXCVAR_DECLARE(bool, framegen);         // WWE 2K17 port (ui/presenter.cpp)
++REXCVAR_DECLARE(int32_t, framegen_fps);
+ REXCVAR_DECLARE(bool, vulkan_validation_enabled);  // (review s95-all: PrepareForSwapchainRetirement)
+ // The game's frame rate for the pacing (the game publishes it when it changes; 0 = 60). 60 on a 120 Hz panel = 2 cycles.
+ REXCVAR_DEFINE_INT32(present_target_fps, 0, "UI/Vulkan",
+@@ -966,6 +969,18 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
+         surface_create_info.pNext = nullptr;
+         surface_create_info.flags = 0;
+         surface_create_info.window = android_native_window_surface.window();
++        if (REXCVAR_GET(framegen)) {
++          // WWE 2K17 port: the screen's rate for the game's pictures and the made ones. Without it Android 15 and newer hold a
++          // game at 60 even on a 120 Hz screen.
++          using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
++          static const auto set_frame_rate = [] {
++            void* const lib = dlopen("libnativewindow.so", RTLD_NOW);
++            return lib ? reinterpret_cast<SetFrameRateFn>(dlsym(lib, "ANativeWindow_setFrameRate")) : nullptr;  // Android 11
++          }();
++          const float rate = REXCVAR_GET(framegen_fps) == 60 ? 120.0f : 60.0f;
++          const int32_t r = set_frame_rate ? set_frame_rate(surface_create_info.window, rate, 0) : -1;
++          REXLOG_INFO("[fg] screen asked for {} Hz: {}", rate, r == 0 ? "ok" : "not possible");
++        }
+         vulkan_surface_create_result = ifn.vkCreateAndroidSurfaceKHR(
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+       } break;
+@@ -1598,7 +1613,14 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   // interfering with GPU command processing, and also to allow tearing so
+   // variable refresh rate may be used where it's available.
+   // Note: If the priorities here are changes, update the cvar descriptions.
+-  if (vulkan_device->extensions().ext_GOOGLE_display_timing && REXCVAR_GET(present_display_timing)) {  // Session 95 review: plain turns pacing off; FIFO without pacing was a new path
++  const bool mailbox_for_framegen =
++      REXCVAR_GET(framegen) && REXCVAR_GET(vulkan_allow_present_mode_mailbox) &&
++      std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) != present_modes.cend();
++  if (mailbox_for_framegen) {
++    // WWE 2K17 port: frame generation shows each picture at its time from a thread of its own (vulkan_framegen.cpp): the newest
++    // one counts, and a full queue must not hold that thread up.
++    swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
++  } else if (vulkan_device->extensions().ext_GOOGLE_display_timing && REXCVAR_GET(present_display_timing)) {  // Session 95 review: plain turns pacing off; FIFO without pacing was a new path
+     // wwe2k14 patch (Session 93): paced presents (present_display_timing) need the queue, as Android's Frame Pacing
+     // library uses it: a desired present time means nothing in the modes that replace or skip frames.
+     swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+@@ -2814,7 +2836,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+   // wwe2k14 patch (Session 93): VK_GOOGLE_display_timing, only with present_display_timing and a device that has it.
+   VkPresentTimeGOOGLE display_timing_time;
+   VkPresentTimesInfoGOOGLE display_timing_times;
+-  if (REXCVAR_GET(present_display_timing) && !framegen_paint_) {  // WWE 2K17 port: frame generation keeps the time itself
++  if (REXCVAR_GET(present_display_timing) && !REXCVAR_GET(framegen)) {  // WWE 2K17 port: frame generation keeps the time itself
+     DisplayTimingPrepare(present_info, display_timing_time, display_timing_times);
+   }
+   VkResult present_result;

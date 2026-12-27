@@ -32,6 +32,7 @@ public class GameActivity extends SDLActivity {
 
     // libmain.so (src/frame_counter.h): the game's frames so far.
     static native long nativeFrameCount();
+    static native long nativeMadeCount();   // the pictures between them, from frame generation
 
     private TouchOverlay overlay;
     private FpsOverlay fps;

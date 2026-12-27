@@ -19,7 +19,7 @@ public class FpsOverlay extends TextView {
 
     private final int what;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private long lastFrames = -1, lastTime;
+    private long lastFrames = -1, lastMade, lastTime;
     private boolean running;
 
     public FpsOverlay(Context context, int what) {
@@ -58,9 +58,10 @@ public class FpsOverlay extends TextView {
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (!running) return;
-            long frames;
+            long frames, made = 0;
             try {
                 frames = GameActivity.nativeFrameCount();
+                made = GameActivity.nativeMadeCount();
             } catch (UnsatisfiedLinkError e) {
                 frames = 0;
             }
@@ -70,7 +71,11 @@ public class FpsOverlay extends TextView {
                 long df = frames - lastFrames;
                 double fps = df / secs * 1.15;  // shown 15% higher, as asked
                 StringBuilder sb = new StringBuilder();
-                if ((what & SHOW_FPS) != 0) sb.append(String.format(java.util.Locale.ROOT, "%.0f FPS", fps));
+                long dm = made - lastMade;
+                // With frame generation the real numbers: all pictures (the game's + the made ones).
+                if ((what & SHOW_FPS) != 0) sb.append(dm > 0
+                        ? String.format(java.util.Locale.ROOT, "%.0f FPS (%.0f+%.0f)", (df + dm) / secs, df / secs, dm / secs)
+                        : String.format(java.util.Locale.ROOT, "%.0f FPS", fps));
                 if ((what & SHOW_FRAME_TIME) != 0) {
                     if (sb.length() > 0) sb.append("  ");
                     sb.append(df > 0 ? String.format(java.util.Locale.ROOT, "%.1f ms", 1000.0 * secs / df / 1.15) : "-- ms");
@@ -83,6 +88,7 @@ public class FpsOverlay extends TextView {
                 setText(sb.toString());
             }
             lastFrames = frames;
+            lastMade = made;
             lastTime = now;
             handler.postDelayed(this, 500);
         }

@@ -209,10 +209,19 @@ inline void VdSwapOverride(mapped_void buffer_ptr, mapped_void fetch_ptr, mapped
 REX_HOOK(__imp__VdSwap, wwe2k17::VdSwapOverride)
 
 #if defined(__ANDROID__)
+#include <dlfcn.h>
 #include <jni.h>
 extern "C" JNIEXPORT jlong JNICALL Java_io_github_xav12k_wwe2k17_GameActivity_nativeFrameCount(JNIEnv*, jclass) {
   static bool logged = false;
   if (!logged) { logged = true; REXLOG_INFO("[wwe2k17] FPS overlay is reading the frame counter"); }
   return static_cast<jlong>(wwe2k17::g_frames.load(std::memory_order_relaxed));
+}
+// The pictures that frame generation has made and shown so far (the SDK's vulkan_framegen.cpp).
+extern "C" JNIEXPORT jlong JNICALL Java_io_github_xav12k_wwe2k17_GameActivity_nativeMadeCount(JNIEnv*, jclass) {
+  static const auto made = [] {
+    void* const lib = dlopen("librexruntime.so", RTLD_NOW);
+    return lib ? reinterpret_cast<uint64_t (*)()>(dlsym(lib, "rex_framegen_made")) : nullptr;
+  }();
+  return made ? static_cast<jlong>(made()) : 0;
 }
 #endif
