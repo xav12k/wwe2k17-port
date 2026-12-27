@@ -5,12 +5,12 @@ generated/default/
 *.iso
 logs/
 .ccache
-private/
-assets/
+/private/
+/assets/
 android/res/
 android/debug.keystore
 android/assets/drivers/
 android/assets/launcher/images/
 android/assets/launcher_bg.jpg
 ccache.locked
-thirdparty/
+/thirdparty/
