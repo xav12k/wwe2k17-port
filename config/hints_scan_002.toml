@@ -1,0 +1,3 @@
+# Hints found from game logs one at a time (functions reached through computed pointers).
+[functions]
+0x82A93D78 = {} # log 004: 16-byte gap between sub_82A63A40 and sub_82A63DB0, called directly

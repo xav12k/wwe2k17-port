@@ -1,0 +1,31 @@
+# Functions in uncovered gaps that follow an unconditional end (b/blr) - found by tools/analysis/find_code_gaps.py.
+# Reached only through computed calls, so static discovery missed them. 0x82A63DA0 is in hints_scan_002.
+[functions]
+0x82255AC8 = {} # gap 24 bytes
+0x8225729C = {} # gap 56 bytes
+0x82257414 = {} # gap 12 bytes
+0x823DDFE0 = {} # gap 16 bytes
+0x825A08C0 = {} # gap 32 bytes
+0x826AEAA0 = {} # gap 40 bytes
+0x82B76C4C = {} # gap 168 bytes
+0x82B76ED4 = {} # gap 12 bytes
+0x82B78640 = {} # gap 160 bytes
+0x82B7875C = {} # gap 1332 bytes
+0x82B79414 = {} # gap 12 bytes
+0x82B825AC = {} # gap 32 bytes
+0x82C02080 = {} # gap 136 bytes
+0x82C1CF60 = {} # gap 16 bytes
+0x82C398F8 = {} # gap 16 bytes
+0x82DECBB8 = {} # gap 24 bytes
+0x82E9BBA8 = {} # gap 64 bytes
+0x82EA90E0 = {} # gap 56 bytes
+0x82ECA318 = {} # gap 72 bytes
+0x82EE5C60 = {} # gap 40 bytes
+0x82F26448 = {} # gap 16 bytes
+0x82F69750 = {} # gap 112 bytes
+0x82F7D120 = {} # gap 16 bytes
+0x8300A9C8 = {} # gap 40 bytes
+0x8307D6C8 = {} # gap 16 bytes
+0x8308BBD8 = {} # gap 16 bytes
+0x8321ED90 = {} # gap 32 bytes
+0x8322E030 = {} # gap 16 bytes

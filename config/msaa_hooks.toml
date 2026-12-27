@@ -1,0 +1,19 @@
+# Scene render-target layout hooks (src/msaa_hook.h): lets the launcher turn the game's 4x MSAA off, which is one
+# EDRAM tile instead of 2-4 predicated strips and lets the GPU's fast "truth" drawing path run.
+# sub_82ADA138's neighbour sub_82AD9788 is the layout lookup (tables at 0x82062890 / 0x82062F90, 256-byte entries
+# {width, height, MSAA type, tile count, 16-byte tile rects}); its only caller is the scene-target builder
+# (the function containing 0x82B0A0C8). Same structure as an earlier port's sub_82C22AF8 (BSD 3-Clause).
+
+# Right after the lookup call (0x82B0A0C8): the 256-byte layout at scene object + 12 is final. r31 = scene object.
+[[midasm_hook]]
+address = 0x82B0A0CC
+name = "wwe2k17_msaa_layout_chosen"
+registers = ["r31"]
+
+# The compare of the layout's MSAA type (r11, loaded from scene object + 20 by the previous instruction) against
+# zero: zero skips creating the scene colour and depth targets. For a layout rewritten above, report non-zero so
+# the targets are still created (the creation calls read the type again and get 0 = 1x).
+[[midasm_hook]]
+address = 0x82B0A0E4
+name = "wwe2k17_msaa_create_gate"
+registers = ["r11", "r31"]

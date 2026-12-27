@@ -1,0 +1,230 @@
+# Test builds of WWE 2K17 for Android, for the developer. The recompiled game code, the launcher's pictures and the signing key are
+# not in this repository: they come from the developer's private one (secret PRIVATE_KEY, a read-only deploy key), are never stored
+# or printed here, and the APK is locked (ci/build-lock.pem) before it leaves the machine: only the developer can open it.
+name: Build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+
+# bash with pipefail: "script | tee log" must fail when the script fails (the default shell lets that pass).
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: android-build
+  cancel-in-progress: false
+
+env:
+  ANDROID_HOME: ${{ github.workspace }}/../android-sdk
+  CCACHE: "1"
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 3G
+  CCACHE_COMPILERCHECK: "string:ndk-29.0.14206865"
+  CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+  CCACHE_BASEDIR: ${{ github.workspace }}
+
+jobs:
+  sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache key for the SDK build
+        id: key
+        run: echo "sdk=sdk-install-original-${{ hashFiles('patches/rexglue-sdk/full/*.diff', 'tools/android/build_sdk.sh', 'tools/android/env.sh') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the SDK build
+        id: sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: out/android/sdk-install
+          key: ${{ steps.key.outputs.sdk }}
+
+      - name: Free disk space
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/lib/android/sdk/ndk
+          df -h /
+
+      - name: Install tools
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ccache ninja-build zip unzip
+          SDKMANAGER=/usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager
+          mkdir -p "$ANDROID_HOME"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          for try in 1 2 3; do
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "ndk;29.0.14206865" && break
+            echo "sdkmanager failed (try $try), retrying"; sleep 10
+          done
+          [ -f "$ANDROID_HOME/ndk/29.0.14206865/build/cmake/android.toolchain.cmake" ]
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          cmake --version
+
+      - name: Restore ccache
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-sdk-${{ github.run_id }}
+          restore-keys: ccache-sdk-
+
+      - name: Build the SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 330
+        env:
+          TN_VARIANT: original
+        run: |
+          mkdir -p out/android
+          tools/android/build_sdk.sh 2>&1 | tee out/android/sdk-build.log
+
+      - name: Save ccache
+        if: always() && steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-sdk-${{ github.run_id }}
+
+      - name: Save the SDK build
+        if: success() && steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out/android/sdk-install
+          key: ${{ steps.key.outputs.sdk }}
+
+  game:
+    needs: sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/audit_clean_tree.py
+
+      - name: Private files (pictures, drivers, signing key)
+        uses: actions/checkout@v4
+        with:
+          repository: xav12k/wwe2k17-recomp
+          ref: bloodframe
+          ssh-key: ${{ secrets.PRIVATE_KEY }}
+          persist-credentials: false
+          path: private
+
+      - name: Private files (the recompiled code)
+        uses: actions/checkout@v4
+        with:
+          repository: xav12k/wwe2k17-recomp
+          ref: generated-backup
+          ssh-key: ${{ secrets.PRIVATE_KEY }}
+          persist-credentials: false
+          path: generated/default
+
+      - name: Put them in place
+        run: |
+          cp -r private/assets . && cp -r private/android/res private/android/debug.keystore android/
+          cp -r private/android/assets/drivers private/android/assets/launcher_bg.jpg android/assets/
+          cp -r private/android/assets/launcher/images android/assets/launcher/
+
+      - name: Original-xex variant - the game's frame-rate block has its original address
+        run: |
+          grep -q 0x837C4710u src/frame_counter.h
+          sed -i 's/0x837C4710u/0x837941D0u/g; s/0x837C4710/0x837941D0/g' src/frame_counter.h
+          grep -c 0x837941D0 src/frame_counter.h
+          # late flip: the D3D late-frame setter and the game's rate word (frame block + 8) of the original xex
+          sed -i 's/sub_82BAE9A8/sub_82B7E9C0/g; s/0x837C4718u/0x837941D8u/g' src/late_flip.h
+          grep -c sub_82B7E9C0 src/late_flip.h
+          # true-native layer: switch to the address set for the original xex
+          sed -i 's#"tn/#"tn_orig/#g' src/frame_counter.h src/wwe2k17_app.h
+          grep -c tn_orig src/frame_counter.h
+
+      - name: Cache key for the SDK build
+        id: key
+        run: echo "sdk=sdk-install-original-${{ hashFiles('patches/rexglue-sdk/full/*.diff', 'tools/android/build_sdk.sh', 'tools/android/env.sh') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Get the SDK build
+        uses: actions/cache/restore@v4
+        with:
+          path: out/android/sdk-install
+          key: ${{ steps.key.outputs.sdk }}
+          fail-on-cache-miss: true
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/lib/android/sdk/ndk
+          df -h /
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ccache ninja-build zip unzip
+          SDKMANAGER=/usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager
+          mkdir -p "$ANDROID_HOME"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          for try in 1 2 3; do
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "ndk;29.0.14206865" "build-tools;36.0.0" "platforms;android-36" && break
+            echo "sdkmanager failed (try $try), retrying"; sleep 10
+          done
+          [ -f "$ANDROID_HOME/platforms/android-36/android.jar" ] && [ -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ]
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          cmake --version
+
+      - name: libadrenotools (loads custom Vulkan drivers)
+        run: git clone --recursive --depth 1 https://github.com/bylaws/libadrenotools thirdparty/libadrenotools
+
+      - name: Restore ccache (locked)
+        uses: actions/cache/restore@v4
+        with:
+          path: ccache.locked
+          key: game-cache-${{ github.run_id }}
+          restore-keys: game-cache-
+
+      - name: Compile the game library
+        timeout-minutes: 330
+        env:
+          PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
+        run: |
+          export PASS="$(printf %s "$PRIVATE_KEY" | sha256sum | cut -d' ' -f1)"; unset PRIVATE_KEY
+          [ ! -f ccache.locked ] || openssl enc -d -aes-256-cbc -pbkdf2 -pass env:PASS -in ccache.locked | tar -x || true
+          mkdir -p out/android
+          bad=0; tools/android/build_game.sh > out/android/game-build.log 2>&1 || bad=1
+          rm -f ccache.locked; [ ! -d .ccache ] || tar -c .ccache | openssl enc -aes-256-cbc -pbkdf2 -pass env:PASS -out ccache.locked
+          # (only the messages, never the lines of code that a compiler prints with them)
+          grep -E "error:|FAILED|CMake Error|ld\.lld" out/android/game-build.log | cut -c1-300 | head -100 || true
+          exit $bad
+
+      - name: Save ccache (locked)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ccache.locked
+          key: game-cache-${{ github.run_id }}
+
+      - name: Bloodframe (frame generation)
+        run: tools/android/build_framegen.sh > out/android/framegen-build.log 2>&1 || { tail -40 out/android/framegen-build.log; exit 1; }
+
+      - name: Package and sign the APK
+        run: |
+          export VERSION_NAME="$(tr -d '[:space:]' < VERSION)" VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
+          tools/android/build_apk.sh > out/android/apk-build.log 2>&1 || { tail -30 out/android/apk-build.log; exit 1; }
+
+      - name: Lock and store
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out/android; cd out/android; V="$(tr -d '[:space:]' < ../../VERSION)"; N=${{ github.run_number }}
+          lock() { openssl cms -encrypt -binary -aes-256-cbc -stream -outform DER -in "$1" -out "$2" ../../ci/build-lock.pem; }
+          if [ -f apk/wwe2k17-android.apk ]; then
+            lock apk/wwe2k17-android.apk "WWE2K17-Android-$V.apk.locked"; sha256sum apk/wwe2k17-android.apk | cut -d' ' -f1 > SHA256.txt
+            gh release create "build-$N" "WWE2K17-Android-$V.apk.locked" SHA256.txt --prerelease -R "$GITHUB_REPOSITORY" --title "Locked test build $N" --notes "Not for download: this file is encrypted, for the developer only."
+          elif ls ./*.log > /dev/null 2>&1; then
+            tar -czf logs.tgz ./*.log; lock logs.tgz logs.tgz.locked
+            gh release create "log-$N" logs.tgz.locked --prerelease -R "$GITHUB_REPOSITORY" --title "Locked build log $N" --notes "Not for download: the encrypted log of a failed build."
+          fi

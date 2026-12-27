@@ -1,0 +1,327 @@
+diff --git a/include/rex/ui/vulkan/fence_oracle.h b/include/rex/ui/vulkan/fence_oracle.h
+new file mode 100644
+index 0000000..6394745
+--- /dev/null
++++ b/include/rex/ui/vulkan/fence_oracle.h
+@@ -0,0 +1,121 @@
++// Android, Turnip on KGSL: a non-blocking fence status. From the WWE '13 Recomp for Android
++// (github.com/dzepdzep/wwe13-recomp-android, BSD 3-Clause); here only with Turnip, other drivers are asked as before.
++//
++// On the KGSL kernel driver a timestamp wait with a timeout of 0 ms means "wait forever" (adreno_drawctxt_wait), and the
++// Turnip build in use passes a zero relative timeout straight through: vkGetFenceStatus and vkWaitForFences(timeout 0)
++// - the "is it done yet?" polls - block until the GPU finishes that submission. The command thread polled after every
++// submission and the presenter's refresh tracker before every swap: a profile of the command thread (off-CPU included)
++// had 52 % of its wall time in kgsl_syncobj_wait, CPU and GPU running in turn instead of side by side.
++//
++// Poll() answers without blocking: an unknown fence is handed to a watcher thread that waits for it (blocking is fine
++// there) and reports it done. A fence the caller resets or destroys must be Forget()-ed first (the watcher may be
++// waiting on it). REX_FENCE_ORACLE=0 turns it off (Poll then asks the driver as before).
++#pragma once
++
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <thread>
++#include <unordered_set>
++
++#include <rex/ui/vulkan/device.h>
++
++namespace rex::ui::vulkan::fence_oracle {
++
++inline bool Enabled(const VulkanDevice* device) {
++#if REX_PLATFORM_ANDROID
++  static const bool on = [device] {
++    const char* v = std::getenv("REX_FENCE_ORACLE");
++    return device->properties().driverID == VK_DRIVER_ID_MESA_TURNIP && !(v && std::strcmp(v, "0") == 0);
++  }();
++  return on;
++#else
++  return false;
++#endif
++}
++
++class Oracle {
++ public:
++  static Oracle& Get() {
++    static Oracle* oracle = new Oracle();  // (never destroyed: the thread outlives static destruction order)
++    return *oracle;
++  }
++
++  // True when the fence is signaled; never blocks while it is not.
++  bool Poll(const VulkanDevice* device, VkFence fence) {
++    if (!Enabled(device)) {
++      return device->functions().vkGetFenceStatus(device->device(), fence) == VK_SUCCESS;
++    }
++    std::unique_lock<std::mutex> lock(mutex_);
++    if (done_.erase(fence)) {
++      return true;
++    }
++    if (queued_.insert(fence).second) {
++      if (!device_) {
++        device_ = device;
++        thread_ = std::thread([this] { Run(); });
++        thread_.detach();
++      }
++      queue_.push_back(fence);
++      cv_.notify_one();
++    }
++    return false;
++  }
++
++  // Before a fence is reset or destroyed (or re-used after the caller waited for it itself).
++  void Forget(VkFence fence) {
++    if (fence == VK_NULL_HANDLE) return;
++    std::unique_lock<std::mutex> lock(mutex_);
++    if (queued_.empty() && done_.empty()) return;
++    // (erased first: a watcher still waiting on it gives up at its next 1 s step)
++    if (queued_.erase(fence)) {
++      for (auto it = queue_.begin(); it != queue_.end(); ++it) {
++        if (*it == fence) {
++          queue_.erase(it);
++          break;
++        }
++      }
++    }
++    done_.erase(fence);
++    idle_cv_.wait(lock, [&] { return current_ != fence; });
++  }
++
++ private:
++  void Run() {
++    std::unique_lock<std::mutex> lock(mutex_);
++    for (;;) {
++      cv_.wait(lock, [&] { return !queue_.empty(); });
++      const VkFence fence = queue_.front();
++      queue_.pop_front();
++      current_ = fence;
++      lock.unlock();
++      VkResult result;
++      do {
++        result = device_->functions().vkWaitForFences(device_->device(), 1, &fence, VK_TRUE, 1000000000ull);
++      } while (result == VK_TIMEOUT && StillWanted(fence));
++      lock.lock();
++      current_ = VK_NULL_HANDLE;
++      if (queued_.erase(fence) && result == VK_SUCCESS) {
++        done_.insert(fence);
++      }
++      idle_cv_.notify_all();
++    }
++  }
++
++  bool StillWanted(VkFence fence) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return queued_.count(fence) != 0;
++  }
++
++  std::mutex mutex_;
++  std::condition_variable cv_, idle_cv_;
++  std::deque<VkFence> queue_;
++  std::unordered_set<VkFence> queued_, done_;
++  VkFence current_ = VK_NULL_HANDLE;
++  const VulkanDevice* device_ = nullptr;
++  std::thread thread_;
++};
++
++}  // namespace rex::ui::vulkan::fence_oracle
+diff --git a/src/core/clock_posix.cpp b/src/core/clock_posix.cpp
+index 00f2382..23d8a5e 100644
+--- a/src/core/clock_posix.cpp
++++ b/src/core/clock_posix.cpp
+@@ -20,6 +20,18 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ 
+ namespace rex::chrono {
+ 
++// From the WWE '13 Android port (dzepdzep, BSD 3-Clause): the host clock the guest timebase (mftb), QueryGuestTickCount and the waits read. CLOCK_MONOTONIC_RAW has no vDSO
++// fast path on older arm64 kernels (the Retroid Flip 2's Snapdragon 865 kernel): every read was a real system call, and the game reads
++// mftb all the time on its render thread (simpleperf, owner-mode match: __kernel_clock_gettime + the kernel entry under it ~9% of all
++// samples, ~30% of that thread). CLOCK_MONOTONIC is served in user space everywhere, runs at the same rate (it differs only by NTP's
++// slewing) and is what std::chrono::steady_clock reads. Other POSIX hosts keep MONOTONIC_RAW.
++#if defined(__ANDROID__)
++constexpr clockid_t kHostClock = CLOCK_MONOTONIC;
++#else
++constexpr clockid_t kHostClock = CLOCK_MONOTONIC_RAW;
++#endif
++
++
+ uint64_t Clock::host_tick_frequency_platform() {
+ #ifdef __APPLE__
+   mach_timebase_info_data_t info;
+@@ -27,7 +39,7 @@ uint64_t Clock::host_tick_frequency_platform() {
+   return (uint64_t)((1000000000ull * (uint64_t)info.denom) / (uint64_t)info.numer);
+ #else
+   timespec res;
+-  int error = clock_getres(CLOCK_MONOTONIC_RAW, &res);
++  int error = clock_getres(kHostClock, &res);
+   assert_zero(error);
+   assert_zero(res.tv_sec);  // Sub second resolution is required.
+ 
+@@ -45,7 +57,7 @@ uint64_t Clock::host_tick_count_platform() {
+   return mach_absolute_time();
+ #else
+   timespec tp;
+-  int error = clock_gettime(CLOCK_MONOTONIC_RAW, &tp);
++  int error = clock_gettime(kHostClock, &tp);
+   assert_zero(error);
+ 
+   return tp.tv_nsec + tp.tv_sec * 1000000000ull;
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index a2c07a5..0f01853 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -48,6 +48,7 @@
+ #include <rex/perf/timeline.h>
+ #include <rex/perf/flight.h>  // wwe2k14 patch (Session 8, FLIGHT)
+ #include <rex/perf/dlaa.h>    // wwe2k14 patch (Session 18, DLAA)
++#include <rex/ui/vulkan/fence_oracle.h>
+ #include <rex/ui/vulkan/streamline.h>  // wwe2k14 patch (Session 18, DLAA step 3)
+ #include <rex/ui/vulkan/fsr.h>         // wwe2k14 patch (Session 33, FSR)
+ #include <rex/math.h>
+@@ -4555,6 +4556,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+   }
+   submissions_in_flight_semaphores_.clear();
+   for (VkFence& fence : submissions_in_flight_fences_) {
++    ui::vulkan::fence_oracle::Oracle::Get().Forget(fence);
+     dfn.vkDestroyFence(device, fence, nullptr);
+   }
+   submissions_in_flight_fences_.clear();
+@@ -16668,8 +16670,13 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+                        : 0;
+   }
+   while (fences_awaited < fences_total) {
++    // (with Turnip this wait of 0 ms blocks until the graphics chip is done: fence_oracle.h)
+     VkResult fence_status =
+-        dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
++        ui::vulkan::fence_oracle::Enabled(GetVulkanDevice())
++            ? (ui::vulkan::fence_oracle::Oracle::Get().Poll(GetVulkanDevice(), submissions_in_flight_fences_[fences_awaited])
++                   ? VK_SUCCESS
++                   : VK_TIMEOUT)
++            : dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
+     if (fence_status != VK_SUCCESS) {
+       if (fence_status == VK_ERROR_DEVICE_LOST) {
+         device_lost_ = true;
+@@ -16690,6 +16697,9 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+     return;
+   }
+   // Reclaim fences.
++  for (size_t i = 0; i < fences_awaited; ++i) {
++    ui::vulkan::fence_oracle::Oracle::Get().Forget(submissions_in_flight_fences_[i]);
++  }
+   fences_free_.reserve(fences_free_.size() + fences_awaited);
+   auto submissions_in_flight_fences_awaited_end = submissions_in_flight_fences_.cbegin();
+   std::advance(submissions_in_flight_fences_awaited_end, fences_awaited);
+diff --git a/src/kernel/xam/apps/xmp_app.cpp b/src/kernel/xam/apps/xmp_app.cpp
+index a5e9088..29305f0 100644
+--- a/src/kernel/xam/apps/xmp_app.cpp
++++ b/src/kernel/xam/apps/xmp_app.cpp
+@@ -9,6 +9,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <chrono>
++
+ #include <rex/kernel/xam/apps/xmp_app.h>
+ #include <rex/logging.h>
+ #include <rex/system/xthread.h>
+@@ -35,8 +37,22 @@ XmpApp::XmpApp(KernelState* kernel_state)
+       next_playlist_handle_(1),
+       next_song_handle_(1) {}
+ 
++namespace {
++// Xenia's sleeps in XMPGetStatus (1 ms) and XMPGetPlaybackController (10 ms) are for a thread that asks in a tight loop, but every
++// call off the main thread took them: a game that asks the music player once a frame slept in every frame. Now only a thread that
++// repeats the question within 2 ms sleeps.
++// (From the WWE '13 Recomp for Android, github.com/dzepdzep/wwe13-recomp-android, BSD 3-Clause.)
++bool AskedInATightLoop(int which) {
++  thread_local std::chrono::steady_clock::time_point last[2]{};
++  const auto now = std::chrono::steady_clock::now();
++  const bool tight = last[which] != std::chrono::steady_clock::time_point{} && now - last[which] < std::chrono::milliseconds(2);
++  last[which] = now;
++  return tight;
++}
++}  // namespace
++
+ X_HRESULT XmpApp::XMPGetStatus(uint32_t state_ptr) {
+-  if (!XThread::GetCurrentThread()->main_thread()) {
++  if (!XThread::GetCurrentThread()->main_thread() && AskedInATightLoop(0)) {
+     // Some stupid games will hammer this on a thread - induce a delay
+     // here to keep from starving real threads.
+     rex::thread::Sleep(std::chrono::milliseconds(1));
+@@ -408,7 +424,7 @@ X_HRESULT XmpApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+       memory::store_and_swap<uint32_t>(memory_->TranslateVirtual(args->controller_ptr), 0);
+       memory::store_and_swap<uint32_t>(memory_->TranslateVirtual(args->locked_ptr), 0);
+ 
+-      if (!XThread::GetCurrentThread()->main_thread()) {
++      if (!XThread::GetCurrentThread()->main_thread() && AskedInATightLoop(1)) {
+         // Atrain spawns a thread 82437FD0 to call this in a tight loop forever.
+         rex::thread::Sleep(std::chrono::milliseconds(10));
+       }
+diff --git a/src/ui/vulkan/vulkan_submission_tracker.cpp b/src/ui/vulkan/vulkan_submission_tracker.cpp
+index a9aa88f..bbbc25b 100644
+--- a/src/ui/vulkan/vulkan_submission_tracker.cpp
++++ b/src/ui/vulkan/vulkan_submission_tracker.cpp
+@@ -13,6 +13,7 @@
+ #include <chrono>
+ #include <cstdint>
+ 
++#include <rex/ui/vulkan/fence_oracle.h>
+ #include <rex/assert.h>
+ #include <rex/perf/hang_beats.h>  // wwe2k14 patch (Session 95, HANG)
+ #include <rex/logging.h>  // wwe2k14 patch (Session 93, log only)
+@@ -49,10 +50,12 @@ void VulkanSubmissionTracker::Shutdown() {
+   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+   const VkDevice device = vulkan_device_->device();
+   for (VkFence fence : fences_reclaimed_) {
++    fence_oracle::Oracle::Get().Forget(fence);
+     dfn.vkDestroyFence(device, fence, nullptr);
+   }
+   fences_reclaimed_.clear();
+   for (const std::pair<uint64_t, VkFence>& fence_pair : fences_pending_) {
++    fence_oracle::Oracle::Get().Forget(fence_pair.second);
+     dfn.vkDestroyFence(device, fence_pair.second, nullptr);
+   }
+   fences_pending_.clear();
+@@ -96,7 +99,7 @@ uint64_t VulkanSubmissionTracker::UpdateAndGetCompletedSubmission() {
+       const std::pair<uint64_t, VkFence>& pending_pair = fences_pending_.front();
+       assert_true(pending_pair.first > submission_completed_on_gpu_);
+       if (FenceHandoverPending(pending_pair.second, false) ||  // wwe2k14 patch (Session 73)
+-          dfn.vkGetFenceStatus(device, pending_pair.second) != VK_SUCCESS) {
++          !fence_oracle::Oracle::Get().Poll(vulkan_device_, pending_pair.second)) {
+         break;
+       }
+       fences_reclaimed_.push_back(pending_pair.second);
+@@ -180,7 +183,7 @@ bool VulkanSubmissionTracker::AwaitSubmissionCompletion(uint64_t submission_inde
+ #endif
+       }
+       // Just refresh the completed submission.
+-      if (dfn.vkGetFenceStatus(device, pending_pair.second) == VK_SUCCESS) {
++      if (fence_oracle::Oracle::Get().Poll(vulkan_device_, pending_pair.second)) {
+         break;
+       }
+       --reclaim_end;
+@@ -206,6 +209,7 @@ VulkanSubmissionTracker::AcquireFenceToAdvanceSubmission() {
+   const VkDevice device = vulkan_device_->device();
+   if (!fences_reclaimed_.empty()) {
+     VkFence reclaimed_fence = fences_reclaimed_.back();
++    fence_oracle::Oracle::Get().Forget(reclaimed_fence);
+     if (dfn.vkResetFences(device, 1, &reclaimed_fence) == VK_SUCCESS) {
+       fence_acquired_ = fences_reclaimed_.back();
+       fences_reclaimed_.pop_back();
+diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
+index eb59543..93107ca 100644
+--- a/src/ui/windowed_app_context_sdl.cpp
++++ b/src/ui/windowed_app_context_sdl.cpp
+@@ -67,6 +67,12 @@ bool SDLWindowedAppContext::Initialize() {
+   if (!requested_driver.empty()) {
+     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, requested_driver.c_str());
+   }
++#if REX_PLATFORM_ANDROID
++  // SDL 3.5.0 at this SDK's commit never blocks in SDL_WaitEvent on Android: its poll sentinel wakes it again at once, and this
++  // thread keeps a core busy (libsdl-org/SDL #16713). Without the sentinel it sleeps until something happens.
++  // (From the WWE '13 Recomp for Android, github.com/dzepdzep/wwe13-recomp-android, BSD 3-Clause.)
++  SDL_SetHint(SDL_HINT_POLL_SENTINEL, "0");
++#endif
+   if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+     REXLOG_ERROR("SDL_InitSubSystem(SDL_INIT_VIDEO) failed: {}", SDL_GetError());
+     return false;

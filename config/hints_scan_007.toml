@@ -1,0 +1,26 @@
+# Function-entry hints from the startup scan of a game log (tools/analysis/scan_hints.py).
+# Each address is the start of code that is only reached through a pointer in the game's data.
+# Checked against the generated code: not inside a function, and the code before it cannot run into it.
+[functions]
+0x8234B5A0 = {} # ptr@0x8200BAF4 GAP_START candidate
+0x823802D8 = {} # ptr@0x8200D594 GAP_START candidate
+0x823802E8 = {} # ptr@0x8200D598 NEAR_START candidate
+0x823802F8 = {} # ptr@0x8200D650 CHAIN candidate
+0x823873A8 = {} # ptr@0x833C194C GAP_START lone
+0x827ADC98 = {} # ptr@0x8202948C GAP_START candidate
+0x827ADCA8 = {} # ptr@0x82036148 NEAR_START candidate
+0x827D0870 = {} # ptr@0x82036A3C GAP_START candidate
+0x828CCA78 = {} # ptr@0x820496F0 GAP_START candidate
+0x82C26C28 = {} # ptr@0x8208EC24 GAP_START candidate
+0x82C28000 = {} # ptr@0x8208EC2C GAP_START candidate
+0x82C28008 = {} # ptr@0x8208F0A4 NEAR_START candidate
+0x82C28018 = {} # ptr@0x8208EFC8 GAP_START candidate
+0x82C28020 = {} # ptr@0x8208EC68 NEAR_START candidate
+0x82C28028 = {} # ptr@0x8208EFC0 NEAR_START candidate
+0x82C28040 = {} # ptr@0x8208EC60 GAP_START candidate
+0x82C3AAB0 = {} # ptr@0x820931C8 GAP_START candidate
+0x82C3C900 = {} # ptr@0x820931C4 GAP_START candidate
+0x831140C0 = {} # ptr@0x821A42C8 GAP_START candidate
+0x8314C9B0 = {} # ptr@0x821A7714 GAP_START candidate
+0x8314C9C0 = {} # ptr@0x821A7770 NEAR_START candidate
+0x832ABE40 = {} # ptr@0x833B6218 GAP_START candidate

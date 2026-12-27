@@ -1,0 +1,23 @@
+# Direct3D-library entry points the true-native layer (src/tn) hooks or calls. The startup scan never reached them,
+# so the generated code had no function there. Each is a real function start (mflr r12 prologue, padding before it) in the patched default.xex.
+[functions]
+0x82BAE520 = {} # prologue 7d8802a6
+0x82BB0AD8 = {} # prologue 7d8802a6
+0x82BB2B70 = {} # prologue 7d8802a6
+0x82BB34B8 = {} # prologue 39800001
+0x82BB3F40 = {} # prologue 7d8802a6
+0x82BB4E40 = {} # prologue 7d8802a6
+0x82BB79D8 = {} # prologue 7d8802a6
+0x82BB8EC0 = {} # prologue 7d8802a6
+0x82BB9FC8 = {} # prologue 7d8802a6
+0x82BBA1A8 = {} # prologue 7d8802a6
+0x82BBBF80 = {} # prologue 7d8802a6
+0x82BBCBB8 = {} # prologue 7d8802a6
+0x82BBCE88 = {} # prologue 7d8802a6
+0x82BBD098 = {} # prologue fbe1fff8
+0x82BBD1D8 = {} # prologue 7d8802a6
+0x82BBE438 = {} # prologue 7d8802a6
+0x82BBE5A8 = {} # prologue 7d8802a6
+0x82BBE918 = {} # prologue 7d8802a6
+0x82BC1150 = {} # prologue 7d8802a6
+0x82BCB000 = {} # prologue 7d8802a6
