@@ -157,6 +157,11 @@ inline void ChooseWay(const std::string& driver_dir, const std::string& name) {
   const size_t digit = gpu.find_first_of("0123456789");
   int way = 0;
   if (digit != std::string::npos && gpu[digit] == '7') way = driver_dir.find("gen8") != std::string::npos ? 3 : 1;
+  // The glitch of 0.3.9 on an Adreno 725: wrestlers drawn as long stripes. A vertex shader here has 256 constants (the bones), which
+  // Turnip loads in an "early preamble"; on Adreno 7xx such a load that reaches past c255 can spoil the next draw's constants (Mesa,
+  // commit c6032750, QCTDD11168486: worked around for the 740's family only, and newer versions make more of these preambles). So
+  // none of them. (The SDK keeps the compiled shaders of this setting in a file of their own.)
+  if (digit != std::string::npos && gpu[digit] == '7' && !std::getenv("IR3_SHADER_DEBUG")) setenv("IR3_SHADER_DEBUG", "noearlypreamble", 1);
   const std::string file = driver_dir + "way.txt";
   if (std::FILE* f = std::fopen(file.c_str(), "r")) {
     int n = 0;
@@ -183,8 +188,8 @@ inline void ChooseWay(const std::string& driver_dir, const std::string& name) {
   }
   if (*kWays[way]) setenv("TU_DEBUG", kWays[way], 1);
   setenv("WWE2K17_DRIVER_NOTE", (driver_dir + "|" + std::to_string(way)).c_str(), 1);
-  REXLOG_INFO("[driver] {}: way of drawing {} ({})", gpu,
-              way, *kWays[way] ? kWays[way] : "the driver's own choice");
+  REXLOG_INFO("[driver] {}: way of drawing {} ({}), shaders {}", gpu, way, *kWays[way] ? kWays[way] : "the driver's own choice",
+              std::getenv("IR3_SHADER_DEBUG") ? std::getenv("IR3_SHADER_DEBUG") : "as usual");
 }
 
 // SetVulkanLoaderOverride callback: the custom driver's libvulkan, or nullptr (the phone's driver).

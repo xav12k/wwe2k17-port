@@ -1,0 +1,756 @@
+diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
+index 6fac492..4db0537 100644
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -818,13 +818,14 @@ class Presenter {
+   virtual PaintResult PaintAndPresentImpl(bool execute_ui_drawers) = 0;
+ 
+   // WWE 2K17 port: frame generation (vulkan/vulkan_framegen.cpp).
+-  // Guest output thread, a new guest frame is ready: true = the implementation has copied it and will show it, and a made one
+-  // before it, from its own thread with FramegenPaint. False = paint as usual.
++  // Guest output thread, a new guest frame is ready: true = the implementation has copied it and painted it, and a made one
++  // before it, with FramegenPaint. False = paint as usual.
+   virtual bool FramegenTakeFrame() { return false; }
+   // Paints one of the implementation's own pictures (`which` in framegen_paint_, 0 = none) instead of the guest output, like
+-  // the guest output thread would. Not when a newer frame than `n` has been taken (`newest`, may be null). False = not painted.
+-  bool FramegenPaint(int which, const std::atomic<uint64_t>* newest, uint64_t n);
++  // the guest output thread would. Only from FramegenTakeFrame (the paint mode's lock is held there). False = not shown.
++  bool FramegenPaint(int which);
+   int framegen_paint_ = 0;
++  PaintResult framegen_result_ = PaintResult::kPresented;
+ 
+   // For calling from the painting implementations if requested.
+   void ExecuteUIDrawersFromUIThread(UIDrawContext& ui_draw_context);
+diff --git a/include/rex/ui/vulkan/presenter.h b/include/rex/ui/vulkan/presenter.h
+index 7209649..2caad55 100644
+--- a/include/rex/ui/vulkan/presenter.h
++++ b/include/rex/ui/vulkan/presenter.h
+@@ -335,7 +335,7 @@ class VulkanPresenter final : public Presenter {
+       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
+     };
+ 
+-    static constexpr uint32_t kSubmissionCount = 3;
++    static constexpr uint32_t kSubmissionCount = 6;  // WWE 2K17 port: 3, and two paints for each guest frame with frame generation
+ 
+     struct GuestOutputPaintPipeline {
+       // Created on initialization.
+@@ -528,6 +528,9 @@ class VulkanPresenter final : public Presenter {
+   Framegen* framegen_ = nullptr;
+   int64_t framegen_retry_at_ = 0, framegen_told_ = 0;
+   int framegen_failures_ = 0;
++  VkSemaphore framegen_wait_ = VK_NULL_HANDLE;  // the next paint waits for it on the graphics chip
++  int64_t framegen_time_ = 0;                   // when the next paint is to be on the screen (CLOCK_MONOTONIC, 0: at once)
++  uint32_t framegen_present_id_ = 0;
+   bool FramegenTakeFrame() override;
+   // The picture that framegen_paint_ names. Its layout is handled around the paint: `end` false before, true after it.
+   std::shared_ptr<GuestOutputImage> FramegenImage(VkCommandBuffer command_buffer, bool end);
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index 08d7dbc..fb54835 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -24,6 +24,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <set>
+@@ -680,7 +681,9 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+ 
+   // wwe2k14 patch (Session 63): the on-disk VkPipelineCache (vulkan_disk_pipeline_cache; Android by default).
+   disk_pipeline_cache::Open(command_processor_.GetVulkanDevice(),
+-                            shader_storage_shareable_root / fmt::format("{:08X}.vkpc", title_id));
++                            shader_storage_shareable_root /
++                                // (WWE 2K17 port: Turnip does not see from its file that it was made with other compiler settings.)
++                                fmt::format("{:08X}{}.vkpc", title_id, std::getenv("IR3_SHADER_DEBUG") ? "_nep" : ""));
+   // wwe2k14 patch (Session 70): the precompile's optimised SPIR-V (before any module is made: the stored pipelines
+   // below come from it too).
+   spirv_opt_store::Open(shader_storage_shareable_root / fmt::format("{:08X}.spvopt", title_id));
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index e3dd103..59fd24c 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -40,6 +40,7 @@ set(REXUI_VULKAN_SOURCES
+     vulkan/ui_samplers.cpp
+     vulkan/vulkan_device.cpp
+     vulkan/vulkan_framegen.cpp
++    vulkan/gpu_clock_android.cpp
+     vulkan/vulkan_immediate_drawer.cpp
+     vulkan/vulkan_instance.cpp
+     vulkan/streamline.cpp
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index c5ce6d1..13c80f9 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -1144,9 +1144,9 @@ void Presenter::PublishGuestOutput(bool is_active) {
+       case PaintMode::kGuestOutputThreadImmediately:
+         // Both painting and window paint requesting are accessible.
+         if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
+-          // WWE 2K17 port: with frame generation the implementation takes the frame and shows it from a thread of its own.
++          // WWE 2K17 port: with frame generation the implementation takes the frame and shows it, and a made one before it.
+           if (is_active && REXCVAR_GET(framegen) && FramegenTakeFrame()) {
+-            paint_result = PaintResult::kPresented;
++            paint_result = framegen_result_;
+           } else {
+             paint_result = PaintAndPresent(false);
+           }
+@@ -2040,29 +2040,15 @@ bool Presenter::InSurfaceOnMonitorFromUIThread() const {
+ #endif  // XE_PLATFORM
+ }
+ 
+-bool Presenter::FramegenPaint(int which, const std::atomic<uint64_t>* newest, uint64_t n) {
+-  PaintResult result = PaintResult::kNotPresented;
+-  {
+-    // Same locking as the guest output thread's own paint: the paint mode (and with it the right to paint from this
+-    // thread) can't change while this is held, and no new guest frame is taken meanwhile.
+-    std::lock_guard<std::mutex> paint_mode_mutex_lock(paint_mode_mutex_);
+-    if (paint_mode_ != PaintMode::kGuestOutputThreadImmediately ||
+-        surface_paint_connection_state_ != SurfacePaintConnectionState::kConnectedPaintable ||
+-        (newest && newest->load() != n)) {
+-      return false;
+-    }
+-    framegen_paint_ = which;
+-    result = PaintAndPresent(false);
+-    framegen_paint_ = 0;
+-    if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+-      RequestPaintOrConnectionRecoveryViaWindow(true);
+-    }
+-  }
+-  if (host_gpu_loss_callback_ &&
+-      (result == PaintResult::kGpuLostResponsible || result == PaintResult::kGpuLostExternally)) {
+-    host_gpu_loss_callback_(result == PaintResult::kGpuLostResponsible, false);
++bool Presenter::FramegenPaint(int which) {
++  if (paint_mode_ != PaintMode::kGuestOutputThreadImmediately ||
++      surface_paint_connection_state_ != SurfacePaintConnectionState::kConnectedPaintable) {
++    return false;
+   }
+-  return true;
++  framegen_paint_ = which;
++  framegen_result_ = PaintAndPresent(false);
++  framegen_paint_ = 0;
++  return framegen_result_ == PaintResult::kPresented || framegen_result_ == PaintResult::kPresentedSuboptimal;
+ }
+ 
+ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
+diff --git a/src/ui/vulkan/gpu_clock_android.cpp b/src/ui/vulkan/gpu_clock_android.cpp
+new file mode 100644
+index 0000000..d2b8f11
+--- /dev/null
++++ b/src/ui/vulkan/gpu_clock_android.cpp
+@@ -0,0 +1,224 @@
++// WWE 2K17 port - the Adreno's clock while frame generation runs.
++//
++// The phone picks a clock at which the chip just finishes the game's own 30 pictures in time; the made ones then come late (1.5 times
++// as long in the GALVAN port's logs). An app may ask KGSL, the kernel's driver, for a power level on a context that was made with a flag
++// for it (msm_kgsl.h: KGSL_CONTEXT_PWR_CONSTRAINT, KGSL_PROP_PWR_CONSTRAINT). The contexts are the Vulkan driver's: so its calls of
++// ioctl() go through a function here, which adds the flag, and the request while it is wanted. The phone's own heat limits stay.
++// Only when late pictures ask for it, for a minute at first; nothing on other chips.
++#include "gpu_clock_android.h"
++
++#include <rex/logging.h>
++
++#if REX_PLATFORM_ANDROID && defined(__aarch64__)
++
++#include <elf.h>
++#include <link.h>
++#include <linux/ioctl.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cerrno>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++
++namespace rex::ui::vulkan::gpu_clock {
++namespace {
++
++struct Property {
++  unsigned int type;
++  void* value;
++  size_t size;
++};
++struct Constraint {
++  unsigned int type, context;
++  void* data;
++  size_t size;
++};
++struct Level {
++  unsigned int level;
++};
++struct ContextCreate {
++  unsigned int flags, id;
++};
++struct GpuCommand {
++  uint64_t flags, cmdlist;
++  unsigned int cmdsize, numcmds;
++  uint64_t objlist;
++  unsigned int objsize, numobjs;
++  uint64_t synclist;
++  unsigned int syncsize, numsyncs, context, timestamp;
++};
++constexpr unsigned int kConstraintProperty = 0x12, kConstraintLevel = 1, kLevelMax = 1;
++constexpr unsigned int kContextFlag = 0x00000800, kCommandFlag = kContextFlag;
++constexpr unsigned int kCreateNumber = 0x13, kCommandNumber = 0x4A, kSetNumber = 0x32;
++
++using Ioctl = int (*)(int, unsigned long, void*);
++std::atomic<Ioctl> g_ioctl{nullptr};
++std::atomic<bool> g_want{false};
++std::mutex g_mutex;
++struct Context {
++  int fd;
++  unsigned int id;
++  bool highest;
++};
++Context g_contexts[8] = {};
++
++void Ask(const Context& c) {
++  Level level = {kLevelMax};
++  Constraint constraint = {c.highest ? kConstraintLevel : 0u, c.id, c.highest ? &level : nullptr, c.highest ? sizeof(level) : 0};
++  Property property = {kConstraintProperty, &constraint, sizeof(constraint)};
++  const int r = g_ioctl.load()(c.fd, _IOW(0x09, kSetNumber, Property), &property);
++  static std::atomic<int> told{0};
++  if (told.fetch_add(1) < 12) {
++    REXLOG_INFO("[fg] graphics clock, driver context {}: {}{}", c.id, c.highest ? "the highest" : "the phone chooses", r ? " (refused)" : "");
++  }
++}
++
++int OurIoctl(int fd, unsigned long request, void* arg) {
++  const Ioctl real = g_ioctl.load(std::memory_order_relaxed);
++  if (((request >> 8) & 0xFF) != 0x09 || !arg) return real(fd, request, arg);
++  const unsigned int number = request & 0xFF;
++  if (number == kCreateNumber) {
++    auto* const c = static_cast<ContextCreate*>(arg);
++    const unsigned int asked = c->flags;
++    c->flags = asked | kContextFlag;
++    int r = real(fd, request, arg);
++    if (r < 0 && errno == EINVAL) {
++      c->flags = asked;
++      return real(fd, request, arg);
++    }
++    if (r == 0) {
++      const int e = errno;
++      std::lock_guard<std::mutex> lock(g_mutex);
++      Context* slot = &g_contexts[0];
++      for (Context& x : g_contexts) {
++        if (x.id == c->id && x.fd == fd) {
++          slot = &x;
++          break;
++        }
++        if (!x.id) slot = &x;
++      }
++      *slot = {fd, c->id, false};
++      errno = e;
++    }
++    return r;
++  }
++  if (number == kCommandNumber) {
++    auto* const c = static_cast<GpuCommand*>(arg);
++    const bool want = g_want.load(std::memory_order_relaxed);
++    if (want) c->flags |= kCommandFlag;  // (each piece of work renews the request)
++    const int e = errno;
++    {
++      std::lock_guard<std::mutex> lock(g_mutex);
++      for (Context& x : g_contexts) {
++        if (x.id == c->context && x.fd == fd && x.id && x.highest != want) {
++          x.highest = want;
++          Ask(x);
++        }
++      }
++    }
++    errno = e;
++  }
++  return real(fd, request, arg);
++}
++
++int Library(dl_phdr_info* info, size_t, void* count) {
++  const char* const name = info->dlpi_name;
++  if (!name || !(std::strstr(name, "vulkan") || std::strstr(name, "freedreno") || std::strstr(name, "adreno") || std::strstr(name, "gsl"))) {
++    return 0;
++  }
++  const ElfW(Dyn)* dyn = nullptr;
++  for (int i = 0; i < info->dlpi_phnum; ++i) {
++    if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) dyn = reinterpret_cast<const ElfW(Dyn)*>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
++  }
++  if (!dyn) return 0;
++  const ElfW(Sym)* symbols = nullptr;
++  const char* strings = nullptr;
++  const ElfW(Rela)* tables[2] = {};
++  size_t sizes[2] = {};
++  for (; dyn->d_tag != DT_NULL; ++dyn) {
++    uintptr_t v = dyn->d_un.d_ptr;
++    if (v && v < info->dlpi_addr) v += info->dlpi_addr;
++    switch (dyn->d_tag) {
++      case DT_SYMTAB: symbols = reinterpret_cast<const ElfW(Sym)*>(v); break;
++      case DT_STRTAB: strings = reinterpret_cast<const char*>(v); break;
++      case DT_JMPREL: tables[0] = reinterpret_cast<const ElfW(Rela)*>(v); break;
++      case DT_PLTRELSZ: sizes[0] = dyn->d_un.d_val; break;
++      case DT_RELA: tables[1] = reinterpret_cast<const ElfW(Rela)*>(v); break;
++      case DT_RELASZ: sizes[1] = dyn->d_un.d_val; break;
++      default: break;
++    }
++  }
++  if (!symbols || !strings) return 0;
++  for (int t = 0; t < 2; ++t) {
++    for (size_t i = 0; tables[t] && i < sizes[t] / sizeof(ElfW(Rela)); ++i) {
++      const auto type = unsigned(ELF64_R_TYPE(tables[t][i].r_info)), symbol = unsigned(ELF64_R_SYM(tables[t][i].r_info));
++      if ((type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT) || !symbol) continue;
++      if (std::strcmp(strings + symbols[symbol].st_name, "ioctl") != 0) continue;
++      auto** const slot = reinterpret_cast<void**>(info->dlpi_addr + tables[t][i].r_offset);
++      if (*slot == reinterpret_cast<void*>(&OurIoctl)) continue;
++      const size_t page = size_t(sysconf(_SC_PAGESIZE));
++      if (mprotect(reinterpret_cast<void*>(uintptr_t(slot) & ~uintptr_t(page - 1)), page, PROT_READ | PROT_WRITE)) continue;
++      if (!g_ioctl.load()) g_ioctl.store(reinterpret_cast<Ioctl>(*slot));
++      *slot = reinterpret_cast<void*>(&OurIoctl);
++      ++*static_cast<int*>(count);
++      REXLOG_INFO("[fg] graphics clock: can be asked for through {}", name);
++    }
++  }
++  return 0;
++}
++
++int64_t Seconds() {
++  timespec t;
++  clock_gettime(CLOCK_MONOTONIC, &t);
++  return t.tv_sec;
++}
++bool g_hooked = false;
++int64_t g_until = 0, g_released = 0, g_hold = 60;
++
++}  // namespace
++
++void Hook() {
++  if (access("/dev/kgsl-3d0", F_OK)) return;
++  int count = 0;
++  dl_iterate_phdr(&Library, &count);
++  g_hooked = g_hooked || count > 0;
++  if (!g_hooked) REXLOG_INFO("[fg] graphics clock: the phone chooses (no call to go through)");
++}
++
++void Want(bool highest) { g_want.store(highest && g_hooked, std::memory_order_relaxed); }
++
++void Judge(double frames) {
++  if (!g_hooked) return;
++  const int64_t now = Seconds();
++  if (!g_want.load(std::memory_order_relaxed)) {
++    if (frames < 0.75) return;
++    if (g_released && now - g_released < 60 && g_hold < 240) g_hold *= 2;  // given back too early the last time
++    g_until = now + g_hold;
++    Want(true);
++    REXLOG_INFO("[fg] a made picture takes {:.2f} frames: the highest graphics clock for {} s", frames, g_hold);
++  } else if (now > g_until) {
++    g_released = now;
++    Want(false);
++  }
++}
++
++std::string State() {
++  return !g_hooked ? "the phone chooses the clock" : g_want.load(std::memory_order_relaxed) ? "highest clock" : "the phone chooses the clock";
++}
++
++}  // namespace rex::ui::vulkan::gpu_clock
++
++#else
++
++namespace rex::ui::vulkan::gpu_clock {
++void Hook() {}
++void Want(bool) {}
++void Judge(double) {}
++std::string State() { return "the phone chooses the clock"; }
++}  // namespace rex::ui::vulkan::gpu_clock
++
++#endif
+diff --git a/src/ui/vulkan/gpu_clock_android.h b/src/ui/vulkan/gpu_clock_android.h
+new file mode 100644
+index 0000000..b9f5fa2
+--- /dev/null
++++ b/src/ui/vulkan/gpu_clock_android.h
+@@ -0,0 +1,11 @@
++// WWE 2K17 port - the Adreno's clock while frame generation runs (gpu_clock_android.cpp).
++#pragma once
++#include <string>
++namespace rex::ui::vulkan::gpu_clock {
++// After the driver is loaded, before a device is made: from then on this app can ask the kernel's driver (KGSL) for the highest clock.
++void Hook();
++void Want(bool highest);
++// Every 60 made pictures: how long one takes, in frames of the game.
++void Judge(double frames);
++std::string State();
++}  // namespace rex::ui::vulkan::gpu_clock
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+index cae68c8..abc6ed5 100644
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -24,6 +24,7 @@
+ #include <rex/string.h>
+ #include <rex/ui/vulkan/streamline.h>  // wwe2k14 patch (Session 18, DLAA)
+ #include <rex/ui/vulkan/device.h>
++#include "gpu_clock_android.h"  // WWE 2K17 port
+ #include "gpu_quirks_apply.h"  // wwe2k14 patch (Session 93, driver quirks)
+ 
+ #if REX_PLATFORM_WIN32  // wwe2k14 patch (Session 55): vulkan_debug_check_buffer_offsets (the calling module)
+@@ -74,6 +75,7 @@ REXCVAR_DEFINE_BOOL(vulkan_gpu_crash_diagnostics, false, "UI/Vulkan",
+ 
+ // wwe2k14 patch (Session 93, idea 14): VK_GOOGLE_display_timing for present pacing on Android (vulkan_presenter.cpp).
+ // Off by default: the extension is not requested and the present is unchanged.
++REXCVAR_DECLARE(bool, framegen);  // WWE 2K17 port (ui/presenter.cpp)
+ REXCVAR_DEFINE_BOOL(present_display_timing, false, "UI/Vulkan",
+                     "Pace presents to the display's refresh with VK_GOOGLE_display_timing where the device has it "
+                     "(desiredPresentTime = last actual present + N refresh cycles for the game's frame rate; Android)")
+@@ -1366,6 +1368,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+ 
+   // Create the device.
+ 
++  // WWE 2K17 port: frame generation asks for the chip's clock through the driver (before its first context is made).
++  if (REXCVAR_GET(framegen)) gpu_clock::Hook();
+   const VkResult device_create_result =
+       ifn.vkCreateDevice(physical_device, &device_create_info, nullptr, &device->device_);
+   if (device_create_result != VK_SUCCESS) {
+diff --git a/src/ui/vulkan/vulkan_framegen.cpp b/src/ui/vulkan/vulkan_framegen.cpp
+index 82077c3..456c750 100644
+--- a/src/ui/vulkan/vulkan_framegen.cpp
++++ b/src/ui/vulkan/vulkan_framegen.cpp
+@@ -4,8 +4,12 @@
+ //   Guest output thread, a new frame n (FramegenTakeFrame, instead of painting it): the frame is copied into real[n % 4] (ours)
+ //   and into in[n % 2] (a hardware buffer that both Vulkan devices see); the library's work follows on the graphics chip as soon
+ //   as the copy is done. The game's thread does not wait for any of it.
+-//   A thread of its own shows them: the made picture when it is finished, the game's own half a frame later. It paints with the
+-//   presenter's usual code (upscaling, letterbox), only from these pictures.
++//   Then both are painted at once, with the presenter's usual code (upscaling, letterbox): the made picture, for which the graphics
++//   chip waits until it is finished, and the game's own, each with the time at which it is to be on the screen, half a frame apart.
++//   So they come before the game's next frame in the chip's queue. (Up to 0.3.9 a thread painted them when they were finished. In a
++//   match on an Adreno 725 a made picture was ready 31.8 ms after the game's, the next frame came after 33.1 and wrote over it: 115 of
++//   120 were lost, though the chip had made them all in time.)
++//   A thread of its own watches how long they take, asks for the chip's clock (gpu_clock_android.cpp) and rests when it is too much.
+ //
+ // --framegen=true turns it on, --framegen_model is the folder of the MAKO-FG model, --framegen_dll a Lossless.dll of the player's.
+ 
+@@ -51,6 +55,7 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
+ #include <thread>
+ 
+ #include "bb_lsfg.h"
++#include "gpu_clock_android.h"
+ 
+ REXCVAR_DECLARE(int32_t, framegen_fps);
+ REXCVAR_DECLARE(std::string, framegen_model);
+@@ -187,8 +192,6 @@ struct VulkanPresenter::Framegen {
+ 
+   struct Job {
+     int64_t at;
+-    uint64_t n;
+-    bool made;
+     int made_fd;
+   };
+ 
+@@ -220,7 +223,7 @@ struct VulkanPresenter::Framegen {
+   VkCommandBuffer cb[kSlots] = {};
+   VkFence fence[kSlots] = {};
+   bool fence_used[kSlots] = {};
+-  VkSemaphore wait[kSlots] = {}, done[kSlots] = {};
++  VkSemaphore wait[kSlots] = {}, done[kSlots] = {}, finished[kSlots] = {};  // finished: the made picture, for its paint
+   bool wait_set = false;  // wait[n % kSlots] has the library's last sync file in it
+   bool in_seen[2] = {};
+ 
+@@ -228,6 +231,8 @@ struct VulkanPresenter::Framegen {
+   int64_t last_at = 0;
+   double every_ms = 0;
+   std::atomic<int64_t> rest_until{0};  // until then only the game's own pictures
++  std::atomic<int64_t> takes{22000000}, every{33333333};  // from the game's frame to the finished made picture; between two frames
++  int64_t last_shown = 0;              // the time given to the newest picture
+ 
+   std::mutex mutex;
+   std::condition_variable cv;
+@@ -353,6 +358,7 @@ struct VulkanPresenter::Framegen {
+       export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+       VkSemaphoreCreateInfo semaphore_info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+       if (dfn.vkCreateSemaphore(device, &semaphore_info, nullptr, &wait[i]) != VK_SUCCESS) return false;
++      if (dfn.vkCreateSemaphore(device, &semaphore_info, nullptr, &finished[i]) != VK_SUCCESS) return false;
+       semaphore_info.pNext = &export_info;
+       if (dfn.vkCreateSemaphore(device, &semaphore_info, nullptr, &done[i]) != VK_SUCCESS) return false;
+     }
+@@ -496,22 +502,61 @@ struct VulkanPresenter::Framegen {
+       }
+     }
+     taken.store(n + 1);
+-    {
+-      std::lock_guard<std::mutex> lock(mutex);
+-      jobs.push_back({now, n, made, made_fd});
++    p.framegen_result_ = PaintResult::kPresented;
++    if (every_ms > 0) every.store(int64_t(every_ms * 1e6), std::memory_order_relaxed);
++    const int64_t half = int64_t(every_ms * 5e5), ready = now + takes.load(std::memory_order_relaxed) + 1500000;
++    if (made) {
++      // Half a frame after the last one, but not before it is finished; and slowly back to that when there is more room than needed.
++      int64_t t = last_shown + half;
++      if (t < ready || t > ready + 4 * half) {
++        t = ready;
++      } else {
++        t -= (t - ready) / 16;
++      }
++      if (made_fd >= 0) {
++        VkImportSemaphoreFdInfoKHR import = {VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
++        import.semaphore = finished[k];
++        import.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
++        import.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++        import.fd = dup(made_fd);
++        if (import.fd >= 0 && import_fd(device, &import) == VK_SUCCESS) {
++          p.framegen_wait_ = finished[k];
++        } else {
++          if (import.fd >= 0) close(import.fd);
++          made = AwaitFd(dup(made_fd), 50);
++        }
++      }
++      if (made) {
++        p.framegen_time_ = t - 2000000;
++        if (p.FramegenPaint(kMade)) g_made.fetch_add(1, std::memory_order_relaxed);
++      }
++      p.framegen_wait_ = VK_NULL_HANDLE;
++      p.framegen_time_ = t + half - 2000000;
++      last_shown = t + half;
++    } else {
++      p.framegen_time_ = 0;
++      last_shown = ready;
++    }
++    p.FramegenPaint(kReal + int(k));
++    p.framegen_time_ = 0;
++    if (made_fd >= 0) {
++      {
++        std::lock_guard<std::mutex> lock(mutex);
++        jobs.push_back({now, made_fd});
++      }
++      cv.notify_one();
+     }
+-    cv.notify_one();
+     return true;
+   }
+ 
+-  // ---- the thread that shows ----
+-  void Show() {
+-    pthread_setname_np(pthread_self(), "fg-show");
+-    int64_t last = 0, last_real = 0, every = 33333333, told = NowNs(), sum_made = 0, pause = 10000000000ll;
+-    uint32_t shown = 0, skipped = 0, late_run = 0, run = 0;
++  // ---- the thread that watches ----
++  void Watch() {
++    pthread_setname_np(pthread_self(), "fg-watch");
++    int64_t told = NowNs(), pause = 10000000000ll;
++    int64_t sum = 0, few_sum = 0;
++    uint32_t count = 0, late = 0, run = 0, late_run = 0, few = 0;
+     while (true) {
+       Job j;
+-      size_t behind;
+       {
+         std::unique_lock<std::mutex> lock(mutex);
+         cv.wait(lock, [this] { return quit.load() || !jobs.empty(); });
+@@ -519,69 +564,48 @@ struct VulkanPresenter::Framegen {
+           for (const Job& left : jobs) {
+             if (left.made_fd >= 0) close(left.made_fd);
+           }
++          jobs.clear();
++          gpu_clock::Want(false);
+           showing.store(false, std::memory_order_release);
+           return;
+         }
+         j = jobs.front();
+         jobs.pop_front();
+-        behind = jobs.size();
+       }
+-      const int64_t d = j.at - last;
+-      last = j.at;
+-      if (d > 5000000 && d < 100000000) every += (d - every) / 8;
+-      const int64_t half = every / 2;
+-      // Behind, or after a pause: only the game's own picture.
+-      bool use = j.made && !behind && d < 150000000;
+-      if (use) {
+-        use = AwaitFd(j.made_fd, 100);
+-        int64_t t = NowNs();
+-        const int64_t took = t - j.at;
+-        if (use) {
+-          if (last_real + half > t && last_real + half - t < half) {
+-            t = last_real + half;
+-            SleepUntil(t);
+-          }
+-          use = p.FramegenPaint(kMade, &taken, j.n + 1);
+-        }
+-        if (use) {
+-          sum_made += took;
+-          ++shown;
+-          g_made.fetch_add(1, std::memory_order_relaxed);
+-          SleepUntil(t + half);
+-          last_real = t + half;
++      AwaitFd(j.made_fd, 200);
++      const int64_t took = std::min<int64_t>(NowNs() - j.at, 200000000), frame = every.load(std::memory_order_relaxed);
++      const int64_t usual = takes.load(std::memory_order_relaxed);
++      takes.store(usual + (took - usual) / (took > usual ? 4 : 16), std::memory_order_relaxed);
++      sum += took;
++      ++count;
++      // Longer than one and a half frames after its frame: the chip cannot keep up with both, its queue only grows. A rest then,
++      // longer each time it was no use to come back.
++      const bool is_late = took > frame + frame / 2;
++      late += is_late ? 1 : 0;
++      late_run += is_late ? 1 : 0;
++      if (++run == 120) {
++        if (late_run > 40) {
++          rest_until = NowNs() + pause;
++          REXLOG_INFO("[fg] {} of 120 made pictures too late: a rest of {} s", late_run, pause / 1000000000);
++          SetWhy("a rest, the pictures come too late");
++          pause = std::min<int64_t>(pause * 2, 60000000000ll);
++        } else if (late_run < 10) {
++          pause = 10000000000ll;
+         }
+-      } else if (j.made_fd >= 0) {
+-        close(j.made_fd);
++        run = late_run = 0;
+       }
+-      if (!use) {
+-        if (j.made) ++skipped;
+-        last_real = NowNs();
+-      }
+-      // Every third made picture too late: the chip is full, and an uneven 30 to 60 looks worse than an even 30. A rest, in
+-      // which the game gets the chip for itself; longer each time it was no use to come back.
+-      if (j.made) {
+-        ++run;
+-        late_run += use ? 0 : 1;
+-        if (run == 120) {
+-          if (late_run > 40) {
+-            rest_until = NowNs() + pause;
+-            REXLOG_INFO("[fg] {} of 120 made pictures too late: a rest of {} s", late_run, pause / 1000000000);
+-            SetWhy("a rest, the graphics chip is full");
+-            pause = std::min<int64_t>(pause * 2, 60000000000ll);
+-          } else if (late_run < 10) {
+-            pause = 10000000000ll;
+-          }
+-          run = late_run = 0;
+-        }
++      few_sum += took;
++      if (++few == 60) {
++        gpu_clock::Judge(double(few_sum) / few / double(frame));
++        few = 0;
++        few_sum = 0;
+       }
+-      // (Two or more newer ones are waiting: its copy is about to be written over.)
+-      if (behind < 2) p.FramegenPaint(kReal + int(j.n % kSlots), nullptr, 0);
+       if (NowNs() - told > 30000000000ll) {
+-        REXLOG_INFO("[fg] {} pictures made and shown, {} left out; one is ready {:.1f} ms after the game's, every {:.1f} ms", shown,
+-                    skipped, shown ? double(sum_made) / shown / 1e6 : 0.0, double(every) / 1e6);
++        REXLOG_INFO("[fg] {} pictures made, {} of them late; one is ready {:.1f} ms after the game's, every {:.1f} ms; {}", count, late,
++                    double(sum) / count / 1e6, double(frame) / 1e6, gpu_clock::State());
+         told = NowNs();
+-        shown = skipped = 0;
+-        sum_made = 0;
++        count = late = 0;
++        sum = 0;
+       }
+     }
+   }
+@@ -597,6 +621,7 @@ struct VulkanPresenter::Framegen {
+       if (fence[i]) dfn.vkDestroyFence(device, fence[i], nullptr);
+       if (wait[i]) dfn.vkDestroySemaphore(device, wait[i], nullptr);
+       if (done[i]) dfn.vkDestroySemaphore(device, done[i], nullptr);
++      if (finished[i]) dfn.vkDestroySemaphore(device, finished[i], nullptr);
+       if (pool[i]) dfn.vkDestroyCommandPool(device, pool[i], nullptr);
+       real[i].reset();
+     }
+@@ -625,7 +650,7 @@ bool VulkanPresenter::FramegenTakeFrame() {
+   const VkExtent2D size = image->extent();
+   // Off after a failure, or made for another picture size (videos, the heat guard's smaller picture): from the start again, 3 s
+   // after a failure and half a second after a new size. (Up to 0.3.6 it stayed off until the game was closed.) Its thread may be waiting
+-  // for the paint mode's lock, which is held here: so it is told to end now and joined with a later frame.
++  // for a picture: so it is told to end now and joined with a later frame.
+   if (framegen_ && framegen_->state.load(std::memory_order_acquire) != 0) {
+     const bool other_size = framegen_->size.width != size.width || framegen_->size.height != size.height;
+     if (other_size) framegen_->Fail("the picture has another size now", int(size.height));
+@@ -659,7 +684,7 @@ bool VulkanPresenter::FramegenTakeFrame() {
+       pthread_setname_np(pthread_self(), "fg-start");
+       if (fg->Start()) {
+         fg->showing.store(true);
+-        fg->shower = std::thread([fg] { fg->Show(); });
++        fg->shower = std::thread([fg] { fg->Watch(); });
+         SetWhy("no picture made yet");
+         fg->state.store(1, std::memory_order_release);
+       } else {
+@@ -683,8 +708,8 @@ std::shared_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::FramegenImag
+             Framegen::kOutside);
+   } else {
+     Barrier(fg.dfn, command_buffer, fg.out->image(), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+-            Framegen::kOutside, family);
++            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
++            Framegen::kOutside, family);  // (the stage at which framegen_wait_ is waited for)
+   }
+   return fg.out;
+ }
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+index 4cdcca2..2296474 100644
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -1553,8 +1553,9 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   swapchain_create_info.pNext = nullptr;
+   swapchain_create_info.flags = 0;
+   swapchain_create_info.surface = surface;
++  // (WWE 2K17 port: with frame generation two pictures wait for their time while the next two are painted.)
+   swapchain_create_info.minImageCount =
+-      std::max(kSubmissionCount, surface_capabilities.minImageCount);
++      std::max(REXCVAR_GET(framegen) ? uint32_t(5) : uint32_t(3), surface_capabilities.minImageCount);
+   if (surface_capabilities.maxImageCount) {
+     swapchain_create_info.minImageCount =
+         std::min(swapchain_create_info.minImageCount, surface_capabilities.maxImageCount);
+@@ -1613,13 +1614,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   // interfering with GPU command processing, and also to allow tearing so
+   // variable refresh rate may be used where it's available.
+   // Note: If the priorities here are changes, update the cvar descriptions.
+-  const bool mailbox_for_framegen =
+-      REXCVAR_GET(framegen) && REXCVAR_GET(vulkan_allow_present_mode_mailbox) &&
+-      std::find(present_modes.cbegin(), present_modes.cend(), VK_PRESENT_MODE_MAILBOX_KHR) != present_modes.cend();
+-  if (mailbox_for_framegen) {
+-    // WWE 2K17 port: frame generation shows each picture at its time from a thread of its own (vulkan_framegen.cpp): the newest
+-    // one counts, and a full queue must not hold that thread up.
+-    swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
++  if (REXCVAR_GET(framegen)) {
++    // WWE 2K17 port: the made picture and the game's own are handed over together, each with its time (vulkan_framegen.cpp): both
++    // must be shown, in their order.
++    swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+   } else if (vulkan_device->extensions().ext_GOOGLE_display_timing && REXCVAR_GET(present_display_timing)) {  // Session 95 review: plain turns pacing off; FIFO without pacing was a new path
+     // wwe2k14 patch (Session 93): paced presents (present_display_timing) need the queue, as Android's Frame Pacing
+     // library uses it: a desired present time means nothing in the modes that replace or skip frames.
+@@ -2762,9 +2760,21 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+   VkSubmitInfo submit_info;
+   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+   submit_info.pNext = nullptr;
+-  submit_info.waitSemaphoreCount = acquire_semaphore != VK_NULL_HANDLE ? 1 : 0;
+-  submit_info.pWaitSemaphores = &acquire_semaphore;
+-  submit_info.pWaitDstStageMask = &acquire_semaphore_wait_stage;
++  // WWE 2K17 port: a made picture is painted when frame generation has finished it (framegen_wait_), on the graphics chip alone.
++  VkSemaphore wait_semaphores[2];
++  VkPipelineStageFlags wait_stages[2];
++  uint32_t wait_count = 0;
++  if (acquire_semaphore != VK_NULL_HANDLE) {
++    wait_semaphores[wait_count] = acquire_semaphore;
++    wait_stages[wait_count++] = acquire_semaphore_wait_stage;
++  }
++  if (framegen_paint_ && framegen_wait_ != VK_NULL_HANDLE) {
++    wait_semaphores[wait_count] = framegen_wait_;
++    wait_stages[wait_count++] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++  }
++  submit_info.waitSemaphoreCount = wait_count;
++  submit_info.pWaitSemaphores = wait_semaphores;
++  submit_info.pWaitDstStageMask = wait_stages;
+   submit_info.commandBufferCount = command_buffer_count;
+   submit_info.pCommandBuffers = command_buffers;
+   submit_info.signalSemaphoreCount = 1;
+@@ -2838,6 +2848,14 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
+   VkPresentTimesInfoGOOGLE display_timing_times;
+   if (REXCVAR_GET(present_display_timing) && !REXCVAR_GET(framegen)) {  // WWE 2K17 port: frame generation keeps the time itself
+     DisplayTimingPrepare(present_info, display_timing_time, display_timing_times);
++  } else if (framegen_paint_ && framegen_time_ && vulkan_device_->extensions().ext_GOOGLE_display_timing) {
++    display_timing_time.presentID = ++framegen_present_id_;
++    display_timing_time.desiredPresentTime = uint64_t(framegen_time_);
++    display_timing_times.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
++    display_timing_times.pNext = nullptr;
++    display_timing_times.swapchainCount = 1;
++    display_timing_times.pTimes = &display_timing_time;
++    present_info.pNext = &display_timing_times;
+   }
+   VkResult present_result;
+   perf::timeline::Record("psub");  // wwe2k14 patch (Session 95): the paint's vkQueueSubmit has returned
