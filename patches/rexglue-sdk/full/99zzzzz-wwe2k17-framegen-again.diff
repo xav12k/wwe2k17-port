@@ -12,18 +12,19 @@ index d430e6f..7209649 100644
    // The picture that framegen_paint_ names. Its layout is handled around the paint: `end` false before, true after it.
    std::shared_ptr<GuestOutputImage> FramegenImage(VkCommandBuffer command_buffer, bool end);
 diff --git a/src/ui/vulkan/vulkan_framegen.cpp b/src/ui/vulkan/vulkan_framegen.cpp
-index 6a3a5fe..8e7a1e0 100644
+index 6a3a5fe..82077c3 100644
 --- a/src/ui/vulkan/vulkan_framegen.cpp
 +++ b/src/ui/vulkan/vulkan_framegen.cpp
-@@ -43,6 +43,7 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
+@@ -43,6 +43,8 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
  #include <cerrno>
  #include <condition_variable>
  #include <cstring>
 +#include <cstdio>
++#include <cstdlib>
  #include <deque>
  #include <mutex>
  #include <string>
-@@ -60,6 +61,24 @@ namespace {
+@@ -60,6 +62,24 @@ namespace {
  
  std::atomic<uint64_t> g_made{0};  // made pictures shown so far
  
@@ -48,7 +49,7 @@ index 6a3a5fe..8e7a1e0 100644
  int64_t NowNs() {
    timespec t;
    clock_gettime(CLOCK_MONOTONIC, &t);
-@@ -103,6 +122,9 @@ void Barrier(const VulkanDevice::Functions& dfn, VkCommandBuffer cb, VkImage ima
+@@ -103,6 +123,9 @@ void Barrier(const VulkanDevice::Functions& dfn, VkCommandBuffer cb, VkImage ima
  extern "C" __attribute__((visibility("default"), used)) uint64_t rex_framegen_made() {
    return g_made.load(std::memory_order_relaxed);
  }
@@ -58,7 +59,7 @@ index 6a3a5fe..8e7a1e0 100644
  
  std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputImage::CreateFromHardwareBuffer(
      const VulkanDevice* const vulkan_device, void* const buffer, const uint32_t width, const uint32_t height) {
-@@ -115,7 +137,7 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
+@@ -115,7 +138,7 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
    VkAndroidHardwareBufferPropertiesANDROID properties = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
    VkResult r = get_properties(device, ahb, &properties);
    if (r != VK_SUCCESS || !properties.memoryTypeBits) {
@@ -67,7 +68,7 @@ index 6a3a5fe..8e7a1e0 100644
      return nullptr;
    }
    auto image = std::unique_ptr<GuestOutputImage>(new GuestOutputImage(vulkan_device, width, height));
-@@ -133,7 +155,7 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
+@@ -133,7 +156,7 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
                 VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
    if ((r = dfn.vkCreateImage(device, &info, nullptr, &image->image_)) != VK_SUCCESS) {
@@ -76,7 +77,7 @@ index 6a3a5fe..8e7a1e0 100644
      return nullptr;
    }
    VkImportAndroidHardwareBufferInfoANDROID import = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID};
-@@ -145,7 +167,7 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
+@@ -145,7 +168,7 @@ std::unique_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::GuestOutputI
    allocate.memoryTypeIndex = uint32_t(__builtin_ctz(properties.memoryTypeBits));
    if ((r = dfn.vkAllocateMemory(device, &allocate, nullptr, &image->memory_)) != VK_SUCCESS ||
        (r = dfn.vkBindImageMemory(device, image->image_, image->memory_, 0)) != VK_SUCCESS) {
@@ -85,7 +86,7 @@ index 6a3a5fe..8e7a1e0 100644
      return nullptr;
    }
    VkImageViewCreateInfo view = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-@@ -176,8 +198,8 @@ struct VulkanPresenter::Framegen {
+@@ -176,9 +199,10 @@ struct VulkanPresenter::Framegen {
    const VkExtent2D size;
  
    const bool twice_60 = REXCVAR_GET(framegen_fps) == 60;  // 60 shown at 120
@@ -94,9 +95,11 @@ index 6a3a5fe..8e7a1e0 100644
 +  std::atomic<int> state{0};  // 0 starting, 1 on, -1 off (FramegenTakeFrame tries again)
 +  std::atomic<bool> quit{false}, showing{false};  // showing: its thread still runs
    std::thread starter, shower;
++  int attempt = 0;  // after failures more carefully: 1 without half precision, 2 also waiting on the processor
  
    decltype(&bb_lsfg_present) lib_present = nullptr;
-@@ -214,7 +236,7 @@ struct VulkanPresenter::Framegen {
+   decltype(&bb_lsfg_destroy_context) lib_destroy = nullptr;
+@@ -214,7 +238,7 @@ struct VulkanPresenter::Framegen {
  
    bool On() const { return state.load(std::memory_order_acquire) == 1; }
    void Fail(const char* what, int r) {
@@ -105,7 +108,7 @@ index 6a3a5fe..8e7a1e0 100644
    }
  
    bool Start() {
-@@ -223,7 +245,7 @@ struct VulkanPresenter::Framegen {
+@@ -223,7 +247,7 @@ struct VulkanPresenter::Framegen {
      get_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(ifn.vkGetDeviceProcAddr(device, "vkGetSemaphoreFdKHR"));
      import_fd = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(ifn.vkGetDeviceProcAddr(device, "vkImportSemaphoreFdKHR"));
      if (!ext.ext_KHR_external_semaphore_fd || !ext.ext_ANDROID_external_memory_android_hardware_buffer || !get_fd || !import_fd) {
@@ -114,7 +117,7 @@ index 6a3a5fe..8e7a1e0 100644
                    ext.ext_ANDROID_external_memory_android_hardware_buffer);
        return false;
      }
-@@ -235,7 +257,7 @@ struct VulkanPresenter::Framegen {
+@@ -235,7 +259,7 @@ struct VulkanPresenter::Framegen {
      void* const lib = dlopen("libbloodframe.so", RTLD_NOW | RTLD_LOCAL);
      if (!lib || !ahb_allocate || !ahb_release) {
        const char* const why = lib ? nullptr : dlerror();
@@ -123,7 +126,7 @@ index 6a3a5fe..8e7a1e0 100644
        return false;
      }
      const auto lib_init = reinterpret_cast<decltype(&bb_lsfg_init_v2)>(dlsym(lib, "bb_lsfg_init_v2"));
-@@ -246,14 +268,14 @@ struct VulkanPresenter::Framegen {
+@@ -246,14 +270,14 @@ struct VulkanPresenter::Framegen {
      lib_destroy = reinterpret_cast<decltype(&bb_lsfg_destroy_context)>(dlsym(lib, "bb_lsfg_destroy_context"));
      lib_shutdown = reinterpret_cast<decltype(&bb_lsfg_shutdown)>(dlsym(lib, "bb_lsfg_shutdown"));
      if (!lib_init || !lib_create || !lib_present || !lib_destroy || !lib_shutdown) {
@@ -140,7 +143,21 @@ index 6a3a5fe..8e7a1e0 100644
        return false;
      }
      VkPhysicalDeviceIDProperties id = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-@@ -280,6 +302,7 @@ struct VulkanPresenter::Framegen {
+@@ -262,6 +286,8 @@ struct VulkanPresenter::Framegen {
+ 
+     const std::string model = REXCVAR_GET(framegen_model), dll = REXCVAR_GET(framegen_dll);
+     BbLsfgInfo info = {};
++    if (attempt > 0) REXLOG_INFO("[fg] try {}: {}", attempt + 1, attempt == 1 ? "without half precision" : "waiting on the processor");
++    if (attempt > 1) setenv("BB_MAKO_SYNC", "host", 1);
+     char err[512] = "";
+     for (int mako = dll.empty() ? 1 : 0; mako < 2 && !lib_started; ++mako) {
+       BbLsfgConfigV2 c = {};
+@@ -276,10 +302,11 @@ struct VulkanPresenter::Framegen {
+       c.config.performance = 1;
+       c.config.generation_count = 1;
+       c.config.shared_format = VK_FORMAT_R8G8B8A8_UNORM;
+-      c.config.fp16 = 1;
++      c.config.fp16 = attempt < 1;
        c.model_path = model.c_str();
        lib_started = lib_init(&c, &info, err, sizeof(err)) == 0;
        REXLOG_INFO("[fg] {}: {}", mako ? "MAKO-FG" : "Lossless Scaling", lib_started ? "started" : err);
@@ -148,7 +165,7 @@ index 6a3a5fe..8e7a1e0 100644
      }
      if (!lib_started) return false;
  
-@@ -291,7 +314,7 @@ struct VulkanPresenter::Framegen {
+@@ -291,7 +318,7 @@ struct VulkanPresenter::Framegen {
        d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
        d.usage = usage | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
        const int r = ahb_allocate(&d, &b);
@@ -157,7 +174,7 @@ index 6a3a5fe..8e7a1e0 100644
        return r == 0;
      };
      for (int i = 0; i < 2; ++i) {
-@@ -305,7 +328,7 @@ struct VulkanPresenter::Framegen {
+@@ -305,7 +332,7 @@ struct VulkanPresenter::Framegen {
      context = lib_create(in_buffer[0], in_buffer[1], &out_buffer, 1, size.width, size.height, VK_FORMAT_R8G8B8A8_UNORM, err,
                           sizeof(err));
      if (context < 0) {
@@ -166,7 +183,7 @@ index 6a3a5fe..8e7a1e0 100644
        return false;
      }
      for (uint32_t i = 0; i < kSlots; ++i) {
-@@ -442,7 +465,7 @@ struct VulkanPresenter::Framegen {
+@@ -442,7 +469,7 @@ struct VulkanPresenter::Framegen {
        BbLsfgPresent out_fds = {{-1, -1, -1}, -1, 0};
        char err[300] = "";
        if (lib_present(context, fd, want ? 1 : 0, &out_fds, err, sizeof(err)) != 0) {
@@ -175,7 +192,7 @@ index 6a3a5fe..8e7a1e0 100644
          Fail("present", 0);
        } else {
          made = want;
-@@ -492,6 +515,7 @@ struct VulkanPresenter::Framegen {
+@@ -492,6 +519,7 @@ struct VulkanPresenter::Framegen {
            for (const Job& left : jobs) {
              if (left.made_fd >= 0) close(left.made_fd);
            }
@@ -183,7 +200,7 @@ index 6a3a5fe..8e7a1e0 100644
            return;
          }
          j = jobs.front();
-@@ -538,6 +562,7 @@ struct VulkanPresenter::Framegen {
+@@ -538,6 +566,7 @@ struct VulkanPresenter::Framegen {
            if (late_run > 40) {
              rest_until = NowNs() + pause;
              REXLOG_INFO("[fg] {} of 120 made pictures too late: a rest of {} s", late_run, pause / 1000000000);
@@ -191,11 +208,11 @@ index 6a3a5fe..8e7a1e0 100644
              pause = std::min<int64_t>(pause * 2, 60000000000ll);
            } else if (late_run < 10) {
              pause = 10000000000ll;
-@@ -594,6 +619,33 @@ bool VulkanPresenter::FramegenTakeFrame() {
+@@ -594,27 +623,53 @@ bool VulkanPresenter::FramegenTakeFrame() {
    }
    if (!image) return false;
    const VkExtent2D size = image->extent();
-+  // Off after a failure, or made for another picture size (videos, the heat guard's smaller picture): from the start again, 10 s
++  // Off after a failure, or made for another picture size (videos, the heat guard's smaller picture): from the start again, 3 s
 +  // after a failure and half a second after a new size. (Up to 0.3.6 it stayed off until the game was closed.) Its thread may be waiting
 +  // for the paint mode's lock, which is held here: so it is told to end now and joined with a later frame.
 +  if (framegen_ && framegen_->state.load(std::memory_order_acquire) != 0) {
@@ -204,7 +221,7 @@ index 6a3a5fe..8e7a1e0 100644
 +    if (!framegen_->On()) {
 +      const int64_t now = NowNs();
 +      if (!framegen_retry_at_) {
-+        framegen_retry_at_ = now + (other_size ? 500000000ll : 10000000000ll);
++        framegen_retry_at_ = now + (other_size ? 500000000ll : 3000000000ll);
 +        framegen_failures_ += other_size ? 0 : 1;
 +      }
 +      if (now - framegen_told_ > 30000000000ll) {
@@ -225,7 +242,8 @@ index 6a3a5fe..8e7a1e0 100644
    if (!framegen_) {
      if (size.width < 64) return false;
      REXLOG_INFO("[fg] first picture ({}x{}): starting", size.width, size.height);
-@@ -601,20 +653,18 @@ bool VulkanPresenter::FramegenTakeFrame() {
+     framegen_ = new Framegen(*this, vulkan_device_, size);
++    framegen_->attempt = framegen_failures_;
      framegen_->starter = std::thread([fg = framegen_] {
        pthread_setname_np(pthread_self(), "fg-start");
        if (fg->Start()) {
