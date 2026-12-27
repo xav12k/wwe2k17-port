@@ -25,6 +25,8 @@
 
 #include <cstdint>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
@@ -115,6 +117,76 @@ inline void StartTrialTimer() {
   }).detach();
 }
 
+// Turnip's ways of drawing (TU_DEBUG), as in the GALVAN port. Turnip builds for newer chips stopped on an Adreno 725 during play
+// ("device lost"), here with frame generation after 22 s. Usually it sorts the triangles into tiles in the chip's own small memory;
+// "sysmem" draws straight to the phone's memory, each further way leaves out one more thing. After each stop the next start is one way
+// more careful (way.txt in the driver's folder). Imported Gen8 drivers (made for Adreno 8xx) start with the last one on a 7xx.
+inline constexpr const char* kWays[] = {"", "sysmem", "sysmem,nolrz", "sysmem,nolrz,noubwc"};
+// The chip's name from the phone's own driver ("Adreno (TM) 725"), before a custom one is opened: Turnip reads TU_DEBUG only once.
+inline std::string PhoneGpu() {
+  std::string found = "chip unknown";
+  void* const lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+  const auto gipa = lib ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr")) : nullptr;
+  const auto create = gipa ? reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance")) : nullptr;
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  app.apiVersion = VK_API_VERSION_1_1;
+  VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  ci.pApplicationInfo = &app;
+  VkInstance instance = VK_NULL_HANDLE;
+  if (!create || create(&ci, nullptr, &instance) != VK_SUCCESS || !instance) return found;
+  const auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(instance, "vkEnumeratePhysicalDevices"));
+  const auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(instance, "vkGetPhysicalDeviceProperties"));
+  const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
+  uint32_t count = 1;
+  VkPhysicalDevice device = VK_NULL_HANDLE;
+  if (enumerate && props && enumerate(instance, &count, &device) >= 0 && count && device) {
+    VkPhysicalDeviceProperties p{};
+    props(device, &p);
+    found = p.deviceName;
+  }
+  if (destroy) destroy(instance, nullptr);
+  return found;
+}
+inline void ChooseWay(const std::string& driver_dir, const std::string& name) {
+  // Only Turnip knows these ways. Any other driver (Mali, Qualcomm's own) just has its name noted, for the launcher's message.
+  setenv("WWE2K17_DRIVER_NOTE", (driver_dir + "|-").c_str(), 1);
+  if (name.find("freedreno") == std::string::npos && name.find("turnip") == std::string::npos &&
+      driver_dir.find("turnip") == std::string::npos) return;
+  if (std::getenv("TU_DEBUG")) return;
+  const std::string gpu = PhoneGpu();
+  const size_t digit = gpu.find_first_of("0123456789");
+  int way = 0;
+  if (digit != std::string::npos && gpu[digit] == '7') way = driver_dir.find("gen8") != std::string::npos ? 3 : 1;
+  const std::string file = driver_dir + "way.txt";
+  if (std::FILE* f = std::fopen(file.c_str(), "r")) {
+    int n = 0;
+    if (std::fscanf(f, "%d", &n) == 1 && n > way && n <= 3) way = n;
+    std::fclose(f);
+  }
+  // The last run ended because this driver stopped?
+  const char* const stopped = std::getenv("WWE2K17_STOPPED_FILE");
+  if (std::FILE* f = stopped ? std::fopen(stopped, "r") : nullptr) {
+    char note[600] = "";
+    if (!std::fgets(note, sizeof(note), f)) note[0] = 0;
+    std::fclose(f);
+    if (std::string(note).rfind(driver_dir + "|", 0) == 0) {
+      const int was = std::atoi(note + driver_dir.size() + 1);
+      if (was >= way && way < 3) {
+        way = was < 3 ? was + 1 : 3;
+        if (std::FILE* w = std::fopen(file.c_str(), "w")) {
+          std::fprintf(w, "%d\n", way);
+          std::fclose(w);
+        }
+      }
+      std::remove(stopped);
+    }
+  }
+  if (*kWays[way]) setenv("TU_DEBUG", kWays[way], 1);
+  setenv("WWE2K17_DRIVER_NOTE", (driver_dir + "|" + std::to_string(way)).c_str(), 1);
+  REXLOG_INFO("[driver] {}: way of drawing {} ({})", gpu,
+              way, *kWays[way] ? kWays[way] : "the driver's own choice");
+}
+
 // SetVulkanLoaderOverride callback: the custom driver's libvulkan, or nullptr (the phone's driver).
 inline void* OpenDriver() {
   const std::string name = REXCVAR_GET(wwe2k17_android_driver);
@@ -129,10 +201,12 @@ inline void* OpenDriver() {
   std::string driver_dir = REXCVAR_GET(wwe2k17_android_driver_dir);
   if (driver_dir.empty()) driver_dir = lib_dir;
   else if (driver_dir.back() != '/') driver_dir += '/';  // libadrenotools joins folder + name as they are
+  ChooseWay(driver_dir, name);
   REXLOG_INFO("[driver] opening {} from {}", name, driver_dir);
   void* handle = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp.empty() ? nullptr : tmp.c_str(),
                                             lib_dir.c_str(), driver_dir.c_str(), name.c_str(), nullptr, nullptr);
   if (!handle) {
+    unsetenv("WWE2K17_DRIVER_NOTE");  // (the phone's own driver draws)
     REXLOG_WARN("[driver] libadrenotools could not open {} ({}): the phone's driver is used", name, dlerror() ? dlerror() : "");
     return nullptr;
   }

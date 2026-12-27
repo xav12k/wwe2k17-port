@@ -221,6 +221,36 @@ public class LauncherActivity extends Activity {
         InputManager im = (InputManager) getSystemService(Context.INPUT_SERVICE);
         if (im != null) im.registerInputDeviceListener(padListener, null);
         if (pageReady) pushState();
+        tellStopped();
+    }
+
+    /** What the game wrote when the graphics driver stopped: "system", or the driver's folder, "|" and its way of drawing; or "". */
+    static String stopped(Context c) {
+        File f = new File(c.getFilesDir(), "gpu_stopped.txt");
+        if (!f.isFile()) return "";
+        try { return new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8").trim(); } catch (Exception e) { return ""; }
+    }
+    private void tellStopped() {
+        File f = new File(getFilesDir(), "gpu_stopped.txt");
+        SharedPreferences p = getSharedPreferences(PREFS_LAUNCHER, MODE_PRIVATE);
+        if (!f.isFile() || p.getLong("stopped_told", 0) == f.lastModified()) return;
+        p.edit().putLong("stopped_told", f.lastModified()).apply();
+        String note = stopped(this);
+        String text = note.equals("system")
+                ? "The game had to close, because your phone's graphics driver stopped. Please start it again. If it happens often, turn Frame generation off or lower the resolution."
+                : note.endsWith("|-")
+                ? "The game had to close, because the chosen graphics driver stopped. Please go back to the System driver: Graphics, Vulkan driver."
+                : note.endsWith("|3")
+                ? "The game had to close, because the chosen graphics driver stopped, also in its safest mode. Please choose another driver: Graphics, Vulkan driver."
+                : "The game had to close, because the chosen graphics driver stopped. The next start uses it in a safer mode. If it happens again, choose another driver: Graphics, Vulkan driver.";
+        android.app.AlertDialog.Builder box = new android.app.AlertDialog.Builder(this).setTitle("The graphics driver stopped")
+                .setMessage(text).setPositiveButton("OK", null);
+        final SharedPreferences game = getSharedPreferences(PREFS_GAME, MODE_PRIVATE);
+        if (game.getInt(FrameGen.PREF, 0) != 0) box.setNeutralButton("Turn frame generation off", (d, w) -> {
+            game.edit().putInt(FrameGen.PREF, 0).apply();
+            if (pageReady) pushState();
+        });
+        box.show();
     }
 
     @Override
@@ -317,7 +347,7 @@ public class LauncherActivity extends Activity {
             try {
                 String drv = gp.getString("driver", "");
                 String low = drv.toLowerCase(Locale.ROOT);
-                String drvName = drv.isEmpty() ? "System" : low.contains("turnip") ? "Turnip"
+                String drvName = drv.isEmpty() ? "System" : low.contains("built_in") ? "Turnip (built in)" : low.contains("turnip") ? "Turnip"
                         : low.contains("malisx2") ? "MaliSX2" : "Custom";
                 String version = versionName(app);
                 values = new JSONObject().put("status", status).put("folder", game.getPath()).put("source", source)

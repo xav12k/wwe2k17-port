@@ -1,0 +1,40 @@
+diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
+index dd5b310..607852b 100644
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -14,6 +14,13 @@
+ #include <rex/perf/timeline.h>
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++#if defined(__ANDROID__)
++#include <unistd.h>
++#endif
+ #include <cctype>
+ #include <cstdint>
+ #include <functional>
+@@ -754,6 +761,21 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread([[maybe_unused]] bool is_respons
+   if (host_gpu_loss_reported_.test_and_set(std::memory_order_relaxed)) {
+     return;
+   }
++#if defined(__ANDROID__)
++  // WWE 2K17 port: up to 0.3.8 the game stood still here and made a new screen 80 times a second. It ends instead; the launcher and
++  // the next start (src/android_driver.h) find out from the file which driver it was and how it was drawing.
++  if (const char* const file = std::getenv("WWE2K17_STOPPED_FILE")) {
++    if (std::FILE* const f = std::fopen(file, "w")) {
++      const char* const note = std::getenv("WWE2K17_DRIVER_NOTE");
++      std::fputs(note ? note : "system", f);
++      std::fclose(f);
++    }
++    REXLOG_ERROR("[driver] the graphics driver has stopped (device lost): the game ends");
++    rex::FlushLogging();
++    std::this_thread::sleep_for(std::chrono::milliseconds(700));
++    _exit(90);
++  }
++#endif
+   rex::FatalError("Graphics device lost (probably due to an internal error)");
+ }
+ 

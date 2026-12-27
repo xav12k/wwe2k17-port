@@ -52,6 +52,10 @@ public class GameActivity extends SDLActivity {
         } catch (ErrnoException e) {
             Log.e(TAG, "setenv WWE2K14_FILES_DIR failed", e);
         }
+        try {  // (before the game's own thread starts) where a stopped graphics driver is noted: src/android_driver.h, LauncherActivity
+            android.system.Os.setenv("WWE2K17_STOPPED_FILE", new java.io.File(getFilesDir(), "gpu_stopped.txt").getPath(), true);
+        } catch (Exception ignored) {
+        }
         super.onCreate(savedInstanceState);
         try {
             getWindow().setSustainedPerformanceMode(true);  // steady clocks (no boost-then-throttle) where the phone supports it

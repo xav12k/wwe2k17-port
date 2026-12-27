@@ -901,7 +901,10 @@ public class MainActivity extends Activity {
         File trial = new File(getFilesDir(), "driver_trial");
         if (trial.exists()) {
             trial.delete();
-            if (!chosenDriver().isEmpty()) {
+            // (It stopped in an orderly way: the next start uses the same driver more carefully, until the last way is reached.)
+            String note = LauncherActivity.stopped(this);
+            boolean careful = note.contains("/" + chosenDriver() + "/|") && !note.endsWith("|3") && !note.endsWith("|-");
+            if (!chosenDriver().isEmpty() && !careful) {
                 chooseDriver("");
                 Toast.makeText(this, "The chosen Vulkan driver did not work (the game stopped within 25 s). Back to the phone's own driver.", Toast.LENGTH_LONG).show();
             }

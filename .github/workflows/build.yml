@@ -130,6 +130,7 @@ jobs:
           cp -r private/assets . && cp -r private/android/res private/android/debug.keystore android/
           cp -r private/android/assets/drivers private/android/assets/launcher_bg.jpg android/assets/
           cp -r private/android/assets/launcher/images android/assets/launcher/
+          bash tools/android/fetch_turnip.sh android/assets/drivers
 
       - name: Original-xex variant - the game's frame-rate block has its original address
         run: |

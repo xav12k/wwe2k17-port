@@ -188,6 +188,16 @@ public class LauncherBridge {
                 File[] list = new File(a.getFilesDir(), "drivers").listFiles();
                 if (list != null) for (File f : list)
                     if (f.isDirectory() && f.getName().toLowerCase(Locale.ROOT).contains(value)) { found = f.getName(); break; }
+                if (found == null && value.equals("built_in")) {  // (its package is in the APK: MainActivity.installBundledDrivers has not run yet)
+                    try (java.io.InputStream in = a.getAssets().open("drivers/Turnip_built_in.zip")) {
+                        DriverImport.Result r = DriverImport.run(in, "Turnip_built_in.zip", new File(a.getFilesDir(), "drivers"));
+                        if (r.ok) {
+                            found = r.folder;
+                            gp().edit().putBoolean("bundled_driver_Turnip_built_in.zip", true).apply();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
                 if (found == null) {
                     toast("No " + value + " driver installed yet. Use Install custom driver first.");
                 } else {
@@ -227,6 +237,7 @@ public class LauncherBridge {
             case "touchEditor": case "controls": openMain("layout"); break;
             case "logViewer": case "logs": showLog(); break;
             case "files": openMain("files"); break;
+            case "drivers": openMain("driver"); break;
             case "graphics": case "game": openMain("settings"); break;
             case "saves": openSaveFolder(""); break;
             case "updates": checkForUpdates(""); break;
