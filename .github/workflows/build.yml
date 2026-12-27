@@ -211,7 +211,8 @@ jobs:
 
       - name: Package and sign the APK
         run: |
-          export VERSION_NAME="$(tr -d '[:space:]' < VERSION)" VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
+          # ("original" in the name tells the app that it holds the code for a plain ISO / unpatched default.xex: MainActivity.buildMismatch)
+          export VERSION_NAME="$(tr -d '[:space:]' < VERSION)-original-$GITHUB_RUN_NUMBER" VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
           tools/android/build_apk.sh > out/android/apk-build.log 2>&1 || { tail -30 out/android/apk-build.log; exit 1; }
 
       - name: Lock and store
