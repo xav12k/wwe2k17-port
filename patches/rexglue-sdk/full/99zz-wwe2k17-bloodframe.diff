@@ -901,7 +901,7 @@ index 0000000..a7909ec
 +      c.config.dll_path = mako ? nullptr : dll.c_str();
 +      std::memcpy(c.config.device_uuid, id.deviceUUID, 16);
 +      std::memcpy(c.config.driver_uuid, id.driverUUID, 16);
-+      c.config.flow_scale = twice_60 ? 0.5f : 0.6f;  // (half the time for it, and half the movement between two pictures)
++      c.config.flow_scale = 0.5f;  // (0.3.13: 0.6 for 30 to 60 cost too much on an Adreno 725; half the movement at 60 to 120)
 +      c.config.performance = 1;
 +      c.config.generation_count = 1;
 +      c.config.shared_format = VK_FORMAT_R8G8B8A8_UNORM;

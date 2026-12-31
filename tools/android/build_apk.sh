@@ -40,6 +40,18 @@ jar cf "$OBJ/classes.jar" -C "$OBJ/classes" .
 
 # 2. Manifest + the app icon -> base APK (the screens themselves are built in code)
 mkdir -p "$OBJ/res"
+# 0.3.13: the phone may offer its performance mode for this game (android.game_mode_config in the manifest). android/res comes
+# from the private repo, so this one file is written here.
+mkdir -p "$ROOT/android/res/xml"
+cat > "$ROOT/android/res/xml/game_mode_config.xml" <<'GMC'
+<?xml version="1.0" encoding="utf-8"?>
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsPerformanceGameMode="true"
+    android:supportsBatteryGameMode="false"
+    android:allowGameAngleDriver="false"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />
+GMC
 "$BUILD_TOOLS/aapt2" compile --dir "$ROOT/android/res" -o "$OBJ/res/res.zip"
 "$BUILD_TOOLS/aapt2" link -R "$OBJ/res/res.zip" --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" \
   --min-sdk-version "$MIN_API" --target-sdk-version "$TARGET_API" \

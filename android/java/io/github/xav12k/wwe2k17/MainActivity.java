@@ -374,6 +374,9 @@ public class MainActivity extends Activity {
         addRow(label, names[cur], () -> new AlertDialog.Builder(this).setTitle(label)
                 .setSingleChoiceItems(names, cur, (d, which) -> {
                     gp.edit().putInt(key, which).apply();
+                    // Frame skip and frame generation exclude each other (as in the WWE 2K19 port): turning one on turns the other off
+                    if (which > 0 && key.equals("frame_skip")) gp.edit().putInt("framegen", 0).apply();
+                    if (which > 0 && key.equals("framegen")) gp.edit().putInt("frame_skip", 0).apply();
                     d.dismiss();
                     buildRows();
                 }).show());
@@ -424,6 +427,7 @@ public class MainActivity extends Activity {
         addChoice("V-Sync", "vsync", 0, "Off (smoother)", "On");
         addChoice("Screen shape", "screen_shape", 0, "16:9 - original (black bars on wide phones)", "18:9", "19.5:9", "20:9", "21:9", "Fill the whole screen (stretched)");
         addChoice("Frame generation", "framegen", 0, "Off", "30 to 60: cooler (touch a little later)", "60 to 120: strong phones with a 120 Hz screen");
+        addChoice("Frame skip", "frame_skip", 0, "Off", "On: draw every 2nd frame (faster on weak phones; frame generation turns off)");
         addChoice("GPU profile", "gpu_prof2", 0, "Balanced (recommended)", "Fast (more shortcuts)");
         addChoice("Crowd", "crowd", 0, "Normal", "Off (faster; use if the crowd is frozen; not used with True native)");
         addChoice("Texture quality", "tex_quality", 2, "High", "Medium", "Low (fastest)");
@@ -1731,7 +1735,18 @@ public class MainActivity extends Activity {
         args.add("--game_data_root=" + dir.getPath());
         SharedPreferences gp = getSharedPreferences(PREFS, MODE_PRIVATE);
         args.add("--wwe2k17_gpu_profile=" + (gp.getInt("gpu_prof2", 0) >= 1 ? 2 : 1));
-        final int made = FrameGen.ready(this) ? gp.getInt("framegen", 0) : 0;  // 1: 30 shown at 60, 2: 60 shown at 120
+        // Frame skip (0.3.13): the GPU draws every 2nd frame only (the SDK's gpu_skip_frame_draws = 2), the game itself keeps its
+        // pace; frame generation is off with it.
+        final boolean frameSkip = gp.getInt("frame_skip", 0) == 1;
+        final int made = FrameGen.ready(this) && !frameSkip ? gp.getInt("framegen", 0) : 0;  // 1: 30 shown at 60, 2: 60 shown at 120
+        if (frameSkip) args.add("--gpu_skip_frame_draws=2");
+        try {  // the battery saver holds the processor back: say so before the game starts
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isPowerSaveMode())
+                runOnUiThread(() -> Toast.makeText(this, "Battery saver is on: the game runs slower. Turn it off for the best speed.",
+                        Toast.LENGTH_LONG).show());
+        } catch (Throwable ignored) {
+        }
         args.add("--wwe2k17_fps_limit=" + (made == 2 ? 60 : new int[] {0, 30, 60}[gp.getInt("fps_limit", 0)]));
         final int[] heights = {360, 480, 540, 720, 1080, 1440};
         int resH = heights[Math.max(0, Math.min(5, gp.getInt("res_h", gp.getInt("res_scale", 0) == 1 ? 5 : 3)))];

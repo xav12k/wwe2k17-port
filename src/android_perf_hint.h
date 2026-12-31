@@ -235,6 +235,18 @@ class PerfHint {
       REXLOG_INFO("[wwe2k17][perf_hint] no performance hint manager on this phone: off");
       return false;
     }
+    // 0.3.13: a phone whose power service has no hint sessions answers -1 here, and every createSession then fails with
+    // errno 0 (0.3.12 log, Adreno 725: four failed tries). Said once, plainly, instead of four warnings.
+    using RateFn = int64_t (*)(APerformanceHintManager*);
+    if (auto rate = reinterpret_cast<RateFn>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"))) {
+      const int64_t ns = rate(manager_);
+      if (ns < 0) {
+        REXLOG_WARN("[wwe2k17][perf_hint] this phone's power service has no performance hint sessions (preferred rate {}): off; "
+                    "the phone's own game mode / performance mode is the way to faster clocks here", ns);
+        return false;
+      }
+      REXLOG_INFO("[wwe2k17][perf_hint] supported, preferred report interval {:.1f} ms", ns / 1e6);
+    }
     return true;
   }
 

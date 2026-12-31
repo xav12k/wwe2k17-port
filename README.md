@@ -11,6 +11,7 @@ emulator.
 
 - Matches, entrances, menus, saves and DLC from your own copy
 - Frame generation: 30 shown at 60 (cooler), or 60 shown at 120 on strong phones ([how](docs/FRAME_GENERATION.md))
+- Frame skip for weak phones: the GPU draws every 2nd frame while the game keeps its pace (frame generation is off with it)
 - Resolution from 360p to 1440p, dynamic resolution, a sharpening upscaler
 - Less heat: the resolution goes down a step before the phone gets too hot
 - Touch controls and gamepads ([controls](docs/CONTROLS.md)), a mods folder, your own graphics driver

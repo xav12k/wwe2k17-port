@@ -93,6 +93,7 @@ public class LauncherBridge {
         o.put("msaa", gp.getInt("msaa", 0) == 1);
         o.put("vsync", gp.getInt("vsync", 0) == 1);
         o.put("frameGen", new String[] {"Off", "60", "120"}[Math.max(0, Math.min(2, gp.getInt("framegen", 0)))]);
+        o.put("frameSkip", gp.getInt("frame_skip", 0) == 1);
         o.put("screenShape", new String[] {"16:9", "18:9", "19.5:9", "20:9", "21:9", "Fill"}[Math.max(0, Math.min(5, gp.getInt("screen_shape", 0)))]);
         o.put("crowdOff", gp.getInt("crowd", 0) == 1);
         o.put("bigCores", gp.getInt("big_cores", 1) == 1);
@@ -141,7 +142,12 @@ public class LauncherBridge {
             case "aniso": g.putInt("aniso", Math.max(0, Arrays.asList("Game", "2×", "4×", "8×", "16×").indexOf(value))); break;
             case "msaa": g.putInt("msaa", on ? 1 : 0); break;
             case "vsync": g.putInt("vsync", on ? 1 : 0); break;
+            case "frameSkip":  // (0.3.13) frame skip and frame generation exclude each other
+                g.putInt("frame_skip", on ? 1 : 0);
+                if (on) g.putInt("framegen", 0);
+                break;
             case "frameGen":
+                if (!value.equals("Off")) g.putInt("frame_skip", 0);
                 g.putInt("framegen", value.equals("120") ? 2 : value.equals("60") ? 1 : 0).apply();
                 if (!value.equals("Off")) a.runOnUiThread(() -> FrameGen.need(a, gp(), a::pushState));
                 return;

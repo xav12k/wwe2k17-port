@@ -8,8 +8,12 @@
 // r3 = 1 for "keep waiting" and 0 when done or in the no-GPU mode.
 //
 // While it says "keep waiting": during the first millisecond with no progress the thread only yields (a short wait still
-// ends as soon as the GPU catches up), after that it sleeps 0.1 ms per check. New progress (record +8 changes), another
-// record, or a gap between calls starts the count again. --wwe2k17_gpu_wait_rest=false turns it off.
+// ends as soon as the GPU catches up), after that the core rests in ARM's "wait for event" until the next event (the
+// kernel's timer event stream wakes it at least every 0.1 ms). 0.3.12 slept there instead: a sleeping thread looks idle to
+// the phone, which then lowers the clocks (0.3.12 log: the fastest core at 787 MHz on a cool phone). "Wait for event"
+// counts as running, so the clocks stay up, at a fraction of a spin's power (the WWE 2K23 port's lesson). New progress
+// (record +8 changes), another record, or a gap between calls starts the count again. --wwe2k17_gpu_wait_rest=false
+// turns it off.
 #pragma once
 
 #include <rex/cvar.h>
@@ -59,8 +63,12 @@ REX_HOOK_RAW(sub_82B80C30) {
   if (now - quiet_since < std::chrono::milliseconds(1)) {
     sched_yield();
   } else {
+#if defined(__aarch64__)
+    __asm__ __volatile__("wfe" ::: "memory");
+#else
     const timespec rest = {0, 100000};  // 0.1 ms
     nanosleep(&rest, nullptr);
+#endif
     last_call = Clock::now();
   }
 }
