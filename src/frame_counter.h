@@ -14,6 +14,7 @@
 #include "tn/half2_hooks.h"  // the ported WWE 2K14 D3D layer (TRUE NATIVE): its hooks of the game's Direct3D library
 #include "tn/d3d_owned.h"
 #include "tn/blackbox.h"
+#include "tn/gpu_wait_rest.h"  // heat fix: a thread waiting for the GPU rests instead of spinning (idea from WWE2K17iOS)
 #include <chrono>
 #include <string>
 #include "thread_stats.h"

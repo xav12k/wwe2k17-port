@@ -30,6 +30,7 @@ in a private place; the finished APK is locked, because it holds the recompiled 
 - [WWE 2K14 Recomp](https://github.com/jarrodfeng/wwe2k14-recomp) by Jarrod: the renderer work and most engine patches (BSD 3-Clause)
 - [WWE '13 Recomp for Android](https://github.com/dzepdzep/wwe13-recomp-android) by dzepdzep: speed and heat fixes (BSD 3-Clause)
 - The WWE 2K15 and WWE 2K16 Android ports: several fixes
+- [WWE2K17iOS](https://github.com/ibuhs/WWE2K17iOS) by ibuhs: the idea for the GPU wait heat fix
 - [Bloodframe](https://github.com/ducvd89/bloodframe) (MIT) and MAKO FG by Eugenio Segala (CC BY-NC 4.0, downloaded by the app, not included)
 - [libadrenotools](https://github.com/bylaws/libadrenotools) (BSD 2-Clause), [SDL](https://github.com/libsdl-org/SDL) (zlib)
 
