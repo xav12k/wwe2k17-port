@@ -532,15 +532,22 @@ public class LauncherBridge {
         try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"))) {
             for (String l; (l = r.readLine()) != null; ) {
                 if (l.length() > 400) l = l.substring(0, 400) + " ...";
-                boolean matters = l.contains("[fg]") || l.contains("[warning]") || l.contains("[error]") || l.contains("[critical]");
+                // 0.3.14: the speed lines (what holds a match back) count too; the file and stub noise of every start does not.
+                boolean speed = l.contains("[why]") || l.contains("[threads]") || l.contains("[perf_hint]") || l.contains("[dynres]")
+                        || l.contains("[heat]") || l.contains("[DRAIN]") || l.contains("display timing: presents") || l.contains("[wwe2k17][cpu]");
+                boolean noise = l.contains("VFS:") || l.contains("ResolvePath(") || l.contains("[NtCreateFile] FAILED") || l.contains("XFileXctd")
+                        || l.contains("Stub XFile") || l.contains("IoDismountVolume") || l.contains("BaseHeap::Alloc") || l.contains("[content]")
+                        || l.contains("[scan] candidate");
+                boolean matters = !noise && (speed || l.contains("[fg]") || l.contains("[warning]") || l.contains("[error]") || l.contains("[critical]"));
                 if (matters && key.length() < max / 3) {
                     String kind = l.replaceAll("[0-9]+", "").replaceAll("^\\[[^\\]]*\\]", "");
                     if (kind.length() > 60) kind = kind.substring(0, 60);
                     Integer n = seen.get(kind);
                     seen.put(kind, n == null ? 1 : n + 1);
-                    if (n == null || n < 6) key.append(l).append('\n');
+                    if (n == null || n < (speed ? 40 : 6)) key.append(l).append('\n');
                 }
-                if (head.length() < max / 3) head.append(l).append('\n');
+                // (the start: without the long list of the graphics chip's properties and the scan's candidates)
+                if (head.length() < max / 3 && !noise && !l.contains("] * ")) head.append(l).append('\n');
             }
         }
         String end = tail(f, max / 3);

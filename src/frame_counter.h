@@ -159,7 +159,7 @@ inline void VdSwapOverride(mapped_void buffer_ptr, mapped_void fetch_ptr, mapped
   wwe2k14::g_guest_frame.store(n, std::memory_order_relaxed);  // the ported layer counts guest frames from this
   if (n == 1 || n % 1800 == 0) REXLOG_INFO("[wwe2k17] guest frame {} (VdSwap hook alive)", n);
   if (REXCVAR_GET(wwe2k17_dt_patch)) wwe2k17::FollowFrameTime(n);
-  if (n % 900 == 0) wwe2k17::threadstats::Report(n);
+  if (n % 300 == 0) wwe2k17::threadstats::Report(n, 300);  // (0.3.14: every 300 frames, with the [why] line)
   // a short [native][seg] diagnostic (why textures are not filled by copy) a few times in a play session
   if (n == 7200 || n == 10800 || n == 14400) rex::cvar::SetFlagByName("gpu_native_segment_log", "4");
   uint32_t game_fps = 60;

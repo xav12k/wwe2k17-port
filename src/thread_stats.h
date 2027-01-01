@@ -56,7 +56,21 @@ inline std::map<int, Sample> Read() {
   return out;
 }
 
-inline void Report(uint64_t frame) {
+// The clock a core runs at now and the most it may run at now (cpufreq, kHz -> MHz); 0 when not readable.
+inline long CoreMhz(int core, const char* which) {
+  if (core < 0) return 0;
+  char path[96];
+  std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/%s", core, which);
+  long v = 0;
+  if (FILE* f = std::fopen(path, "r")) {
+    if (std::fscanf(f, "%ld", &v) != 1) v = 0;
+    std::fclose(f);
+  }
+  return v / 1000;
+}
+
+// frames: how many guest frames since the last call (0.3.13 and before: always 900).
+inline void Report(uint64_t frame, uint64_t frames = 900) {
   static std::map<int, Sample> last;
   static auto last_time = std::chrono::steady_clock::now();
   auto now = std::chrono::steady_clock::now();
@@ -79,8 +93,28 @@ inline void Report(uint64_t frame) {
       std::snprintf(tmp, sizeof tmp, " [%s t%d core %d: %.0f%%]", rows[i].s.name.c_str(), rows[i].tid, rows[i].s.core, rows[i].pct);
       line += tmp;
     }
+    const double fps = double(frames) / secs;
     REXLOG_INFO("[wwe2k17][threads] frame {} ({:.1f} s, {:.1f} fps): busiest threads (100% = one full core):{}", frame, secs,
-                900.0 / secs, line);
+                fps, line);
+    // 0.3.14, the cause detector: one plain line that says what holds the game back, for the shared log's "what matters".
+    if (!rows.empty()) {
+      const Row& top = rows.front();
+      const long cur = CoreMhz(top.s.core, "scaling_cur_freq"), allowed = CoreMhz(top.s.core, "scaling_max_freq"),
+                 most = CoreMhz(top.s.core, "cpuinfo_max_freq");
+      std::string second;
+      if (rows.size() > 1) {
+        char tmp[96];
+        std::snprintf(tmp, sizeof tmp, "; next: %s %.0f%%", rows[1].s.name.c_str(), rows[1].pct);
+        second = tmp;
+      }
+      if (top.pct >= 85.0) {
+        REXLOG_WARN("[wwe2k17][why] {:.1f} game fps: the limit is the thread '{}' ({:.0f}% of a core, core {} at {} MHz, allowed {} of {}){}: "
+                    "the game goes only as fast as this thread", fps, top.s.name, top.pct, top.s.core, cur, allowed, most, second);
+      } else {
+        REXLOG_WARN("[wwe2k17][why] {:.1f} game fps: no thread is full (busiest '{}' {:.0f}%, core {} at {} MHz, allowed {} of {}){}: "
+                    "the threads wait, most likely for the graphics chip", fps, top.s.name, top.pct, top.s.core, cur, allowed, most, second);
+      }
+    }
   }
   last = std::move(cur);
   last_time = now;
